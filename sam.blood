@@ -1,0 +1,928 @@
+/// SAM 1.6 (Sequence Alignment/Map) parser/writer and full CIGAR codec
+/// (`M/I/D/N/S/H/P/=/X`), SAM headers (`@HD/@SQ/@RG/@PG/@CO`), bitmask flags,
+/// optional typed tags (`A/i/f/Z/H/B`), and zero-allocation CIGAR validator.
+namespace noodles_bio
+
+// --- SAM Bitmask Flag Constants (SAM 1.6 §1.4.2) ---
+
+pub const SAM_FLAG_PAIRED: u16 = 0x0001u16
+pub const SAM_FLAG_PROPER_PAIR: u16 = 0x0002u16
+pub const SAM_FLAG_UNMAPPED: u16 = 0x0004u16
+pub const SAM_FLAG_MATE_UNMAPPED: u16 = 0x0008u16
+pub const SAM_FLAG_REVERSE: u16 = 0x0010u16
+pub const SAM_FLAG_MATE_REVERSE: u16 = 0x0020u16
+pub const SAM_FLAG_READ1: u16 = 0x0040u16
+pub const SAM_FLAG_READ2: u16 = 0x0080u16
+pub const SAM_FLAG_SECONDARY: u16 = 0x0100u16
+pub const SAM_FLAG_QC_FAIL: u16 = 0x0200u16
+pub const SAM_FLAG_DUPLICATE: u16 = 0x0400u16
+pub const SAM_FLAG_SUPPLEMENTARY: u16 = 0x0800u16
+
+// --- CIGAR Codec ---
+
+/// CIGAR alignment operation kind (`M`, `I`, `D`, `N`, `S`, `H`, `P`, `=`, `X`).
+@derive(Copy, Eq, Show)
+pub enum CigarOpKind {
+    /// Alignment match (`M`) — consumes query and reference.
+    Match,
+    /// Insertion to the reference (`I`) — consumes query.
+    Insertion,
+    /// Deletion from the reference (`D`) — consumes reference.
+    Deletion,
+    /// Skipped region from the reference (`N`) — consumes reference.
+    Skip,
+    /// Soft clipping (`S`) — consumes query.
+    SoftClip,
+    /// Hard clipping (`H`) — consumes neither.
+    HardClip,
+    /// Padding (`P`) — consumes neither.
+    Pad,
+    /// Sequence match (`=`) — consumes query and reference.
+    SequenceMatch,
+    /// Sequence mismatch (`X`) — consumes query and reference.
+    SequenceMismatch,
+}
+
+/// A single `(length, kind)` CIGAR operation.
+@derive(Copy, Eq, Show)
+pub struct CigarOp {
+    pub len: u32,
+    pub kind: CigarOpKind,
+}
+
+/// Parsed CIGAR alignment string (`*` is represented as an empty `ops` vector).
+@derive(Eq, Show)
+pub struct Cigar {
+    pub ops: Vec<CigarOp>,
+}
+
+/// Convert a CIGAR operation ASCII byte into its `CigarOpKind`.
+pub fn CigarOpKind.from_byte(b: u8) -> CigarOpKind fails { BioError } {
+    match b {
+        77u8 => .Match,            // 'M'
+        73u8 => .Insertion,        // 'I'
+        68u8 => .Deletion,         // 'D'
+        78u8 => .Skip,             // 'N'
+        83u8 => .SoftClip,         // 'S'
+        72u8 => .HardClip,         // 'H'
+        80u8 => .Pad,              // 'P'
+        61u8 => .SequenceMatch,    // '='
+        88u8 => .SequenceMismatch, // 'X'
+        _ => fail .InvalidCigar { at: 0u64 },
+    }
+}
+
+/// Convert a `CigarOpKind` back to its canonical single ASCII byte.
+pub fn CigarOpKind.to_byte(k: CigarOpKind) -> u8 {
+    match k {
+        .Match => 77u8,
+        .Insertion => 73u8,
+        .Deletion => 68u8,
+        .Skip => 78u8,
+        .SoftClip => 83u8,
+        .HardClip => 72u8,
+        .Pad => 80u8,
+        .SequenceMatch => 61u8,
+        .SequenceMismatch => 88u8,
+    }
+}
+
+/// True iff `k` consumes reference bases (`M`, `D`, `N`, `=`, `X`).
+pub fn CigarOpKind.consumes_reference(k: CigarOpKind) -> bool {
+    k is .Match | .Deletion | .Skip | .SequenceMatch | .SequenceMismatch
+}
+
+/// True iff `k` consumes query/read bases (`M`, `I`, `S`, `=`, `X`).
+pub fn CigarOpKind.consumes_query(k: CigarOpKind) -> bool {
+    k is .Match | .Insertion | .SoftClip | .SequenceMatch | .SequenceMismatch
+}
+
+/// Helper: check whether `b` is one of the 9 valid CIGAR op bytes (zero-alloc).
+@inline
+priv fn is_cigar_op_byte(b: u8) -> bool {
+    b == 77u8 || b == 73u8 || b == 68u8 || b == 78u8 || b == 83u8 || b == 72u8 || b == 80u8 || b == 61u8 || b == 88u8
+}
+
+/// Zero-allocation validator for SAM CIGAR byte slices (`*` or `([1-9][0-9]*[MIDNSHP=X])+` with `u32` lengths).
+pub fn is_valid_cigar(src: [u8]) -> bool {
+    if src.len() == 0u64 { return false }
+    if src.len() == 1u64 && src[0u64] == 42u8 { return true }
+
+    let i: u64 = 0u64
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    while i < src.len() {
+        let first: u8 = src[i]
+        // Reject non-digit and leading zero (also rejects zero-length ops like `0M`).
+        if first < 49u8 || first > 57u8 { return false }
+        let acc: u64 = (first - 48u8).to_u64()
+        i += 1u64
+        while i < src.len() && is_ascii_digit(src[i]) {
+            let d: u64 = (src[i] - 48u8).to_u64()
+            if acc > (max_u32 - d) / 10u64 { return false }
+            acc = acc * 10u64 + d
+            i += 1u64
+        }
+        if i >= src.len() || !is_cigar_op_byte(src[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parse a SAM CIGAR string from raw bytes (`*` -> empty `Cigar`).
+pub fn parse_cigar_bytes(src: [u8]) -> Cigar fails { BioError } {
+    if src.len() == 0u64 { fail .InvalidCigar { at: 0u64 } }
+    if src.len() == 1u64 && src[0u64] == 42u8 {
+        return Cigar { ops: Vec.new<CigarOp>() }
+    }
+
+    let ops: Vec<CigarOp> = Vec.new<CigarOp>()
+    let i: u64 = 0u64
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    while i < src.len() {
+        let op_start: u64 = i
+        let first: u8 = src[i]
+        if first < 49u8 || first > 57u8 {
+            fail .InvalidCigar { at: op_start }
+        }
+        let acc: u64 = (first - 48u8).to_u64()
+        i += 1u64
+        while i < src.len() && is_ascii_digit(src[i]) {
+            let d: u64 = (src[i] - 48u8).to_u64()
+            if acc > (max_u32 - d) / 10u64 {
+                fail .InvalidCigar { at: i }
+            }
+            acc = acc * 10u64 + d
+            i += 1u64
+        }
+        if i >= src.len() {
+            fail .InvalidCigar { at: i }
+        }
+        let kind: CigarOpKind = try { CigarOpKind.from_byte(src[i])? } catch {
+            _ => fail .InvalidCigar { at: i }
+        }
+        i += 1u64
+        ops.push(CigarOp { len: acc.to_u32(), kind })
+    }
+    Cigar { ops }
+}
+
+/// Parse a SAM CIGAR UTF-8 string.
+pub fn parse_cigar(src: str) -> Cigar fails { BioError } {
+    let raw: [u8] = src
+    parse_cigar_bytes(raw)?
+}
+
+/// Format a `Cigar` into canonical SAM notation (`*` when empty).
+pub fn format_cigar(c: Cigar) -> str {
+    if c.ops.len() == 0u64 { return "*" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.ops.len() * 4u64)
+    for op in c.ops {
+        out.push_u64(op.len.to_u64())
+        out.push_byte(op.kind.to_byte())
+    }
+    out.to_str() ?? "*"
+}
+
+/// True iff this CIGAR has no operations (`*`).
+pub fn Cigar.is_empty(c: Cigar) -> bool {
+    c.ops.len() == 0u64
+}
+
+/// Reference span consumed by this CIGAR (sum of `M`, `D`, `N`, `=`, `X` lengths).
+pub fn Cigar.alignment_reference_len(c: Cigar) -> u64 {
+    let total: u64 = 0u64
+    for op in c.ops {
+        if op.kind.consumes_reference() {
+            total += op.len.to_u64()
+        }
+    }
+    total
+}
+
+/// Query/read length consumed by this CIGAR (sum of `M`, `I`, `S`, `=`, `X` lengths).
+pub fn Cigar.alignment_query_len(c: Cigar) -> u64 {
+    let total: u64 = 0u64
+    for op in c.ops {
+        if op.kind.consumes_query() {
+            total += op.len.to_u64()
+        }
+    }
+    total
+}
+
+// --- SAM Flags ---
+
+/// Typed wrapper around the SAM 16-bit `FLAG` bitmask.
+@derive(Copy, Eq, Show)
+pub struct SamFlags {
+    pub bits: u16,
+}
+
+pub fn SamFlags.is_paired(f: SamFlags) -> bool { (f.bits & SAM_FLAG_PAIRED) != 0u16 }
+pub fn SamFlags.is_proper_pair(f: SamFlags) -> bool { (f.bits & SAM_FLAG_PROPER_PAIR) != 0u16 }
+pub fn SamFlags.is_unmapped(f: SamFlags) -> bool { (f.bits & SAM_FLAG_UNMAPPED) != 0u16 }
+pub fn SamFlags.is_mapped(f: SamFlags) -> bool { (f.bits & SAM_FLAG_UNMAPPED) == 0u16 }
+pub fn SamFlags.is_mate_unmapped(f: SamFlags) -> bool { (f.bits & SAM_FLAG_MATE_UNMAPPED) != 0u16 }
+pub fn SamFlags.is_reverse(f: SamFlags) -> bool { (f.bits & SAM_FLAG_REVERSE) != 0u16 }
+pub fn SamFlags.is_mate_reverse(f: SamFlags) -> bool { (f.bits & SAM_FLAG_MATE_REVERSE) != 0u16 }
+pub fn SamFlags.is_read1(f: SamFlags) -> bool { (f.bits & SAM_FLAG_READ1) != 0u16 }
+pub fn SamFlags.is_read2(f: SamFlags) -> bool { (f.bits & SAM_FLAG_READ2) != 0u16 }
+pub fn SamFlags.is_secondary(f: SamFlags) -> bool { (f.bits & SAM_FLAG_SECONDARY) != 0u16 }
+pub fn SamFlags.is_qc_fail(f: SamFlags) -> bool { (f.bits & SAM_FLAG_QC_FAIL) != 0u16 }
+pub fn SamFlags.is_duplicate(f: SamFlags) -> bool { (f.bits & SAM_FLAG_DUPLICATE) != 0u16 }
+pub fn SamFlags.is_supplementary(f: SamFlags) -> bool { (f.bits & SAM_FLAG_SUPPLEMENTARY) != 0u16 }
+
+// --- SAM Headers & Optional Tags ---
+
+/// A single SAM 1.6 header line (`@HD`, `@SQ`, `@RG`, `@PG`, or `@CO`).
+@derive(Eq, Show)
+pub enum SamHeaderLine {
+    /// `@HD` file-level metadata (`VN` required).
+    Header { pub fields: Vec<(str, str)> },
+    /// `@SQ` reference sequence dictionary (`SN` and `LN` required).
+    ReferenceSequence { pub fields: Vec<(str, str)> },
+    /// `@RG` read group (`ID` required).
+    ReadGroup { pub fields: Vec<(str, str)> },
+    /// `@PG` program record (`ID` required).
+    Program { pub fields: Vec<(str, str)> },
+    /// `@CO` one-line free-text comment.
+    Comment(str),
+}
+
+/// Complete SAM 1.6 header section.
+@derive(Eq, Show)
+pub struct SamHeader {
+    pub lines: Vec<SamHeaderLine>,
+}
+
+/// Typed numeric array payload for SAM optional `B:` tags (`c/C/s/S/i/I/f`).
+@derive(Eq, Show)
+pub enum SamArrayValue {
+    Int8(Vec<i8>),
+    UInt8(Vec<u8>),
+    Int16(Vec<i16>),
+    UInt16(Vec<u16>),
+    Int32(Vec<i32>),
+    UInt32(Vec<u32>),
+    Float(Vec<f32>),
+}
+
+/// Typed value for a SAM optional alignment tag (`TAG:TYPE:VALUE`).
+@derive(Eq, Show)
+pub enum SamTagValue {
+    /// Printable single character (`A`).
+    Char(u8),
+    /// Signed/unsigned integer in `-2^31..=2^32-1` (`i`).
+    Int(i64),
+    /// Single-precision IEEE-754 float (`f`).
+    Float(f32),
+    /// Printable ASCII string (`Z`).
+    String(str),
+    /// Even-length uppercase hexadecimal byte array (`H`).
+    Hex(str),
+    /// Typed numeric array (`B`).
+    Array(SamArrayValue),
+}
+
+/// A single SAM optional tag (`TAG:TYPE:VALUE`).
+@derive(Eq, Show)
+pub struct SamTag {
+    pub tag: str,
+    pub value: SamTagValue,
+}
+
+/// A single SAM 1.6 alignment record (11 mandatory fields + optional tags).
+@derive(Eq, Show)
+pub struct SamRecord {
+    pub qname: str,
+    pub flag: u16,
+    pub rname: str,
+    pub pos: u64,
+    pub mapq: u8,
+    pub cigar: Cigar,
+    pub rnext: str,
+    pub pnext: u64,
+    pub tlen: i64,
+    pub seq: str,
+    pub qual: str,
+    pub tags: Vec<SamTag>,
+}
+
+/// A complete SAM 1.6 document (header + alignment records).
+@derive(Eq, Show)
+pub struct SamDocument {
+    pub header: SamHeader,
+    pub records: Vec<SamRecord>,
+}
+
+// Convenience bitmask helpers directly on `SamRecord`.
+pub fn SamRecord.flags(r: SamRecord) -> SamFlags { SamFlags { bits: r.flag } }
+pub fn SamRecord.is_paired(r: SamRecord) -> bool { (r.flag & SAM_FLAG_PAIRED) != 0u16 }
+pub fn SamRecord.is_proper_pair(r: SamRecord) -> bool { (r.flag & SAM_FLAG_PROPER_PAIR) != 0u16 }
+pub fn SamRecord.is_unmapped(r: SamRecord) -> bool { (r.flag & SAM_FLAG_UNMAPPED) != 0u16 }
+pub fn SamRecord.is_mapped(r: SamRecord) -> bool { (r.flag & SAM_FLAG_UNMAPPED) == 0u16 }
+pub fn SamRecord.is_mate_unmapped(r: SamRecord) -> bool { (r.flag & SAM_FLAG_MATE_UNMAPPED) != 0u16 }
+pub fn SamRecord.is_reverse(r: SamRecord) -> bool { (r.flag & SAM_FLAG_REVERSE) != 0u16 }
+pub fn SamRecord.is_mate_reverse(r: SamRecord) -> bool { (r.flag & SAM_FLAG_MATE_REVERSE) != 0u16 }
+pub fn SamRecord.is_read1(r: SamRecord) -> bool { (r.flag & SAM_FLAG_READ1) != 0u16 }
+pub fn SamRecord.is_read2(r: SamRecord) -> bool { (r.flag & SAM_FLAG_READ2) != 0u16 }
+pub fn SamRecord.is_secondary(r: SamRecord) -> bool { (r.flag & SAM_FLAG_SECONDARY) != 0u16 }
+pub fn SamRecord.is_qc_fail(r: SamRecord) -> bool { (r.flag & SAM_FLAG_QC_FAIL) != 0u16 }
+pub fn SamRecord.is_duplicate(r: SamRecord) -> bool { (r.flag & SAM_FLAG_DUPLICATE) != 0u16 }
+pub fn SamRecord.is_supplementary(r: SamRecord) -> bool { (r.flag & SAM_FLAG_SUPPLEMENTARY) != 0u16 }
+
+/// Look up an optional SAM tag value by its 2-character tag name (e.g. `"NM"`, `"RG"`, `"MD"`).
+pub fn SamRecord.get_tag(r: SamRecord, tag: str) -> Option<SamTagValue> {
+    for t in r.tags {
+        if t.tag == tag {
+            return .Some(t.value.clone())
+        }
+    }
+    .None
+}
+
+/// Validate a 2-character SAM tag (`[A-Za-z][A-Za-z0-9]`).
+@inline
+priv fn is_valid_sam_tag_name(b: [u8]) -> bool {
+    b.len() == 2u64 && is_ascii_alpha(b[0u64]) && is_ascii_alnum(b[1u64])
+}
+
+/// Helper: check if `fields` contains a given tag name.
+priv fn header_fields_get(fields: [(str, str)], key: str) -> Option<str> {
+    for f in fields {
+        if f.0 == key { return .Some(f.1.clone()) }
+    }
+    .None
+}
+
+/// Parse a SAM header line (`@HD`, `@SQ`, `@RG`, `@PG`, `@CO`).
+priv fn parse_sam_header_line(line: [u8], line_no: u64, byte_offset: u64) -> SamHeaderLine fails { BioError } {
+    if line.len() < 3u64 || line[0u64] != 64u8 {
+        fail .InvalidSamHeader { line: line_no }
+    }
+    let rec_type: [u8] = line[0u64..3u64]
+    if bytes_eq(rec_type, "@CO") {
+        if line.len() == 3u64 {
+            return .Comment("")
+        }
+        if line[3u64] != 9u8 {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        return .Comment(bytes_to_str(line[4u64..line.len()], byte_offset + 4u64)?)
+    }
+
+    if line.len() < 4u64 || line[3u64] != 9u8 {
+        fail .InvalidSamHeader { line: line_no }
+    }
+    let rest: [u8] = line[4u64..line.len()]
+    let parts: Vec<(u64, u64)> = split_byte_ranges(rest, 9u8)
+    let fields: Vec<(str, str)> = Vec.with_capacity<(str, str)>(parts.len())
+    for p in parts {
+        let (a, b): (u64, u64) = p
+        let tok: [u8] = rest[a..b]
+        if tok.len() < 4u64 || tok[2u64] != 58u8 || !is_valid_sam_tag_name(tok[0u64..2u64]) {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        let k: str = bytes_to_str(tok[0u64..2u64], byte_offset + 4u64 + a)?
+        let v: str = bytes_to_str(tok[3u64..tok.len()], byte_offset + 4u64 + a + 3u64)?
+        fields.push((k, v))
+    }
+
+    if bytes_eq(rec_type, "@HD") {
+        if header_fields_get(fields.view_of(), "VN").is_none() {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        return .Header { fields }
+    }
+    if bytes_eq(rec_type, "@SQ") {
+        let .Some(_) = header_fields_get(fields.view_of(), "SN") else {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        let .Some(ln_str) = header_fields_get(fields.view_of(), "LN") else {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        let ln_bytes: [u8] = ln_str
+        let ln_val: u64 = try { parse_u64_bytes_strict(ln_bytes, line_no)? } catch {
+            _ => fail .InvalidSamHeader { line: line_no }
+        }
+        if ln_val == 0u64 { fail .InvalidSamHeader { line: line_no } }
+        return .ReferenceSequence { fields }
+    }
+    if bytes_eq(rec_type, "@RG") {
+        if header_fields_get(fields.view_of(), "ID").is_none() {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        return .ReadGroup { fields }
+    }
+    if bytes_eq(rec_type, "@PG") {
+        if header_fields_get(fields.view_of(), "ID").is_none() {
+            fail .InvalidSamHeader { line: line_no }
+        }
+        return .Program { fields }
+    }
+
+    fail .InvalidSamHeader { line: line_no }
+}
+
+/// Parse a SAM `B:<subtype>(,<val>)*` typed numeric array value.
+priv fn parse_sam_array_value(val: [u8], line_no: u64) -> SamArrayValue fails { BioError } {
+    if val.len() == 0u64 { fail .InvalidSamTag { line: line_no } }
+    let sub: u8 = val[0u64]
+    let elem_ranges: Vec<(u64, u64)> = if val.len() == 1u64 {
+        Vec.new<(u64, u64)>()
+    } else {
+        if val[1u64] != 44u8 { fail .InvalidSamTag { line: line_no } }
+        split_byte_ranges(val[2u64..val.len()], 44u8)
+    }
+    let body: [u8] = if val.len() > 2u64 { val[2u64..val.len()] } else { val[0u64..0u64] }
+
+    match sub {
+        99u8 => { // 'c' i8
+            let xs: Vec<i8> = Vec.with_capacity<i8>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: i64 = try { parse_i64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v < -128i64 || v > 127i64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_i8())
+            }
+            .Int8(xs)
+        },
+        67u8 => { // 'C' u8
+            let xs: Vec<u8> = Vec.with_capacity<u8>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: u64 = try { parse_u64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v > 255u64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_u8())
+            }
+            .UInt8(xs)
+        },
+        115u8 => { // 's' i16
+            let xs: Vec<i16> = Vec.with_capacity<i16>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: i64 = try { parse_i64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v < -32768i64 || v > 32767i64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_i16())
+            }
+            .Int16(xs)
+        },
+        83u8 => { // 'S' u16
+            let xs: Vec<u16> = Vec.with_capacity<u16>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: u64 = try { parse_u64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v > 65535u64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_u16())
+            }
+            .UInt16(xs)
+        },
+        105u8 => { // 'i' i32
+            let xs: Vec<i32> = Vec.with_capacity<i32>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: i64 = try { parse_i64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v < -2147483648i64 || v > 2147483647i64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_i32())
+            }
+            .Int32(xs)
+        },
+        73u8 => { // 'I' u32
+            let xs: Vec<u32> = Vec.with_capacity<u32>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: u64 = try { parse_u64_bytes_strict(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                if v > 4294967295u64 { fail .InvalidSamTag { line: line_no } }
+                xs.push(v.to_u32())
+            }
+            .UInt32(xs)
+        },
+        102u8 => { // 'f' f32
+            let xs: Vec<f32> = Vec.with_capacity<f32>(elem_ranges.len())
+            for r in elem_ranges {
+                let v: f32 = try { parse_finite_f32_bytes(body[r.0..r.1], line_no)? } catch {
+                    _ => fail .InvalidSamTag { line: line_no }
+                }
+                xs.push(v)
+            }
+            .Float(xs)
+        },
+        _ => fail .InvalidSamTag { line: line_no },
+    }
+}
+
+/// Parse a SAM optional tag (`TAG:TYPE:VALUE`, supporting `A`, `i`, `f`, `Z`, `H`, `B`).
+priv fn parse_sam_tag(tok: [u8], line_no: u64, byte_offset: u64) -> SamTag fails { BioError } {
+    if tok.len() < 5u64 || tok[2u64] != 58u8 || tok[4u64] != 58u8 || !is_valid_sam_tag_name(tok[0u64..2u64]) {
+        fail .InvalidSamTag { line: line_no }
+    }
+    let tag: str = bytes_to_str(tok[0u64..2u64], byte_offset)?
+    let ty: u8 = tok[3u64]
+    let val: [u8] = tok[5u64..tok.len()]
+
+    let value: SamTagValue = match ty {
+        65u8 => { // 'A' printable character
+            if val.len() != 1u64 || !is_ascii_graphic(val[0u64]) {
+                fail .InvalidSamTag { line: line_no }
+            }
+            .Char(val[0u64])
+        },
+        105u8 => { // 'i' integer (-2^31 ..= 2^32-1 per SAM 1.6)
+            let v: i64 = try { parse_i64_bytes_strict(val, line_no)? } catch {
+                _ => fail .InvalidSamTag { line: line_no }
+            }
+            if v < -2147483648i64 || v > 4294967295i64 {
+                fail .InvalidSamTag { line: line_no }
+            }
+            .Int(v)
+        },
+        102u8 => { // 'f' float
+            let v: f32 = try { parse_finite_f32_bytes(val, line_no)? } catch {
+                _ => fail .InvalidSamTag { line: line_no }
+            }
+            .Float(v)
+        },
+        90u8 => { // 'Z' printable string
+            for i in 0u64..val.len() {
+                if !is_ascii_printable(val[i]) {
+                    fail .InvalidSamTag { line: line_no }
+                }
+            }
+            .String(bytes_to_str(val, byte_offset + 5u64)?)
+        },
+        72u8 => { // 'H' uppercase hex byte array (even length)
+            if (val.len() % 2u64) != 0u64 {
+                fail .InvalidSamTag { line: line_no }
+            }
+            for i in 0u64..val.len() {
+                let b: u8 = val[i]
+                let is_uhex: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8)
+                if !is_uhex { fail .InvalidSamTag { line: line_no } }
+            }
+            .Hex(bytes_to_str(val, byte_offset + 5u64)?)
+        },
+        66u8 => { // 'B' typed array
+            .Array(parse_sam_array_value(val, line_no)?)
+        },
+        _ => fail .InvalidSamTag { line: line_no },
+    }
+
+    SamTag { tag, value }
+}
+
+/// Parse a single 11+-column SAM 1.6 alignment record line.
+priv fn parse_sam_record_bytes(line: [u8], line_no: u64, byte_offset: u64) -> SamRecord fails { BioError } {
+    let cols: Vec<(u64, u64)> = split_byte_ranges(line, 9u8)
+    if cols.len() < 11u64 {
+        fail .InvalidSamRecord { line: line_no }
+    }
+
+    // 1. QNAME
+    let (q0, q1): (u64, u64) = cols[0u64]
+    let qn: [u8] = line[q0..q1]
+    if qn.len() == 0u64 || qn.len() > 254u64 { fail .InvalidSamRecord { line: line_no } }
+    for i in 0u64..qn.len() {
+        let b: u8 = qn[i]
+        if !is_ascii_graphic(b) || b == 64u8 { fail .InvalidSamRecord { line: line_no } }
+    }
+    let qname: str = bytes_to_str(qn, byte_offset + q0)?
+
+    // 2. FLAG
+    let (f0, f1): (u64, u64) = cols[1u64]
+    let flag_u64: u64 = parse_u64_bytes_strict(line[f0..f1], line_no)?
+    if flag_u64 > 65535u64 { fail .InvalidSamRecord { line: line_no } }
+    let flag: u16 = flag_u64.to_u16()
+
+    // 3. RNAME
+    let (r0, r1): (u64, u64) = cols[2u64]
+    let rn: [u8] = line[r0..r1]
+    if rn.len() == 0u64 { fail .InvalidSamRecord { line: line_no } }
+    for i in 0u64..rn.len() {
+        if !is_ascii_graphic(rn[i]) { fail .InvalidSamRecord { line: line_no } }
+    }
+    let rname: str = bytes_to_str(rn, byte_offset + r0)?
+
+    // 4. POS (0..=2^31-1)
+    let (p0, p1): (u64, u64) = cols[3u64]
+    let pos: u64 = parse_u64_bytes_strict(line[p0..p1], line_no)?
+    if pos > 2147483647u64 { fail .InvalidSamRecord { line: line_no } }
+
+    // 5. MAPQ (0..=255)
+    let (m0, m1): (u64, u64) = cols[4u64]
+    let mapq_u64: u64 = parse_u64_bytes_strict(line[m0..m1], line_no)?
+    if mapq_u64 > 255u64 { fail .InvalidSamRecord { line: line_no } }
+    let mapq: u8 = mapq_u64.to_u8()
+
+    // 6. CIGAR
+    let (cg0, cg1): (u64, u64) = cols[5u64]
+    let cigar: Cigar = parse_cigar_bytes(line[cg0..cg1])?
+
+    // 7. RNEXT
+    let (rn0, rn1): (u64, u64) = cols[6u64]
+    let rnx: [u8] = line[rn0..rn1]
+    if rnx.len() == 0u64 { fail .InvalidSamRecord { line: line_no } }
+    for i in 0u64..rnx.len() {
+        if !is_ascii_graphic(rnx[i]) { fail .InvalidSamRecord { line: line_no } }
+    }
+    let rnext: str = bytes_to_str(rnx, byte_offset + rn0)?
+
+    // 8. PNEXT (0..=2^31-1)
+    let (pn0, pn1): (u64, u64) = cols[7u64]
+    let pnext: u64 = parse_u64_bytes_strict(line[pn0..pn1], line_no)?
+    if pnext > 2147483647u64 { fail .InvalidSamRecord { line: line_no } }
+
+    // 9. TLEN (-2^31+1 ..= 2^31-1)
+    let (t0, t1): (u64, u64) = cols[8u64]
+    let tlen: i64 = parse_i64_bytes_strict(line[t0..t1], line_no)?
+    if tlen < -2147483647i64 || tlen > 2147483647i64 { fail .InvalidSamRecord { line: line_no } }
+
+    // 10. SEQ
+    let (s0, s1): (u64, u64) = cols[9u64]
+    let seq_slice: [u8] = line[s0..s1]
+    if seq_slice.len() == 0u64 { fail .InvalidSamRecord { line: line_no } }
+    let seq_is_star: bool = bytes_eq(seq_slice, "*")
+    if !seq_is_star {
+        for i in 0u64..seq_slice.len() {
+            let b: u8 = seq_slice[i]
+            if !is_ascii_alpha(b) && b != 61u8 && b != 46u8 {
+                fail .InvalidSamRecord { line: line_no }
+            }
+        }
+        if !cigar.is_empty() && cigar.alignment_query_len() != seq_slice.len() {
+            fail .InvalidSamRecord { line: line_no }
+        }
+    }
+    let seq: str = bytes_to_str(seq_slice, byte_offset + s0)?
+
+    // 11. QUAL
+    let (ql0, ql1): (u64, u64) = cols[10u64]
+    let qual_slice: [u8] = line[ql0..ql1]
+    if qual_slice.len() == 0u64 { fail .InvalidSamRecord { line: line_no } }
+    let qual_is_star: bool = bytes_eq(qual_slice, "*")
+    if !qual_is_star {
+        for i in 0u64..qual_slice.len() {
+            let b: u8 = qual_slice[i]
+            if b < 33u8 || b > 126u8 {
+                fail .InvalidPhredScore { byte: b, line: line_no }
+            }
+        }
+        if !seq_is_star && qual_slice.len() != seq_slice.len() {
+            fail .InvalidSamRecord { line: line_no }
+        }
+    }
+    let qual: str = bytes_to_str(qual_slice, byte_offset + ql0)?
+
+    // 12+. Optional tags
+    let tags: Vec<SamTag> = Vec.with_capacity<SamTag>(cols.len() - 11u64)
+    for ti in 11u64..cols.len() {
+        let (ta, tb): (u64, u64) = cols[ti]
+        tags.push(parse_sam_tag(line[ta..tb], line_no, byte_offset + ta)?)
+    }
+
+    SamRecord {
+        qname,
+        flag,
+        rname,
+        pos,
+        mapq,
+        cigar,
+        rnext,
+        pnext,
+        tlen,
+        seq,
+        qual,
+        tags,
+    }
+}
+
+/// Parse a standalone SAM 1.6 alignment record line.
+pub fn parse_sam_record(line: str) -> SamRecord fails { BioError } {
+    let raw: [u8] = strip_trailing_cr(line)
+    if raw.len() == 0u64 { fail .Empty }
+    parse_sam_record_bytes(raw, 1u64, 0u64)?
+}
+
+/// Parse a complete SAM 1.6 document (headers + alignment records) from raw bytes.
+pub fn parse_sam_bytes(src: [u8]) -> SamDocument fails { BioError } {
+    let header_lines: Vec<SamHeaderLine> = Vec.new<SamHeaderLine>()
+    let records: Vec<SamRecord> = Vec.new<SamRecord>()
+    let seen_alignment: bool = false
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        pos = next_pos
+        if lo == hi { continue }
+        let line: [u8] = src[lo..hi]
+        if line[0u64] == 64u8 {
+            if seen_alignment {
+                fail .InvalidSamHeader { line: line_no }
+            }
+            header_lines.push(parse_sam_header_line(line, line_no, lo)?)
+        } else {
+            seen_alignment = true
+            records.push(parse_sam_record_bytes(line, line_no, lo)?)
+        }
+    }
+
+    SamDocument {
+        header: SamHeader { lines: header_lines },
+        records,
+    }
+}
+
+/// Parse a complete SAM 1.6 document from UTF-8 text.
+pub fn parse_sam(src: str) -> SamDocument fails { BioError } {
+    let raw: [u8] = src
+    parse_sam_bytes(raw)?
+}
+
+// --- SAM Writers ---
+
+/// Append a SAM optional tag into `out`.
+priv fn write_sam_tag_into(mut out: std.bytes.Bytes, t: SamTag) {
+    out.push_str(t.tag)
+    out.push_byte(58u8)
+    match t.value {
+        .Char(c) => {
+            out.push_str("A:")
+            out.push_byte(c)
+        },
+        .Int(v) => {
+            out.push_str("i:")
+            out.push_i64(v)
+        },
+        .Float(v) => {
+            out.push_str("f:")
+            push_f32_compact(mut out, v)
+        },
+        .String(s) => {
+            out.push_str("Z:")
+            out.push_str(s)
+        },
+        .Hex(h) => {
+            out.push_str("H:")
+            out.push_str(h)
+        },
+        .Array(arr) => {
+            out.push_str("B:")
+            match arr {
+                .Int8(xs) => {
+                    out.push_byte(99u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_i64(x.to_i64())
+                    }
+                },
+                .UInt8(xs) => {
+                    out.push_byte(67u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_u64(x.to_u64())
+                    }
+                },
+                .Int16(xs) => {
+                    out.push_byte(115u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_i64(x.to_i64())
+                    }
+                },
+                .UInt16(xs) => {
+                    out.push_byte(83u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_u64(x.to_u64())
+                    }
+                },
+                .Int32(xs) => {
+                    out.push_byte(105u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_i64(x.to_i64())
+                    }
+                },
+                .UInt32(xs) => {
+                    out.push_byte(73u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        out.push_u64(x.to_u64())
+                    }
+                },
+                .Float(xs) => {
+                    out.push_byte(102u8)
+                    for x in xs {
+                        out.push_byte(44u8)
+                        push_f32_compact(mut out, x)
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Append a single SAM alignment record (without trailing newline) into `out`.
+priv fn write_sam_record_into(mut out: std.bytes.Bytes, rec: SamRecord) {
+    out.push_str(rec.qname)
+    out.push_byte(9u8)
+    out.push_u64(rec.flag.to_u64())
+    out.push_byte(9u8)
+    out.push_str(rec.rname)
+    out.push_byte(9u8)
+    out.push_u64(rec.pos)
+    out.push_byte(9u8)
+    out.push_u64(rec.mapq.to_u64())
+    out.push_byte(9u8)
+    out.push_str(format_cigar(rec.cigar))
+    out.push_byte(9u8)
+    out.push_str(rec.rnext)
+    out.push_byte(9u8)
+    out.push_u64(rec.pnext)
+    out.push_byte(9u8)
+    out.push_i64(rec.tlen)
+    out.push_byte(9u8)
+    out.push_str(rec.seq)
+    out.push_byte(9u8)
+    out.push_str(rec.qual)
+    for t in rec.tags {
+        out.push_byte(9u8)
+        write_sam_tag_into(mut out, t)
+    }
+}
+
+/// Serialize a single `SamRecord` (without trailing newline).
+pub fn write_sam_record(rec: SamRecord) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_sam_record_into(mut out, rec)
+    out.to_str() ?? ""
+}
+
+/// Serialize a complete `SamDocument` (header lines + alignment records).
+pub fn write_sam(doc: SamDocument) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    for line in doc.header.lines {
+        match line {
+            .Header { fields } => {
+                out.push_str("@HD")
+                for f in fields {
+                    out.push_byte(9u8)
+                    out.push_str(f.0)
+                    out.push_byte(58u8)
+                    out.push_str(f.1)
+                }
+                out.push_byte(10u8)
+            },
+            .ReferenceSequence { fields } => {
+                out.push_str("@SQ")
+                for f in fields {
+                    out.push_byte(9u8)
+                    out.push_str(f.0)
+                    out.push_byte(58u8)
+                    out.push_str(f.1)
+                }
+                out.push_byte(10u8)
+            },
+            .ReadGroup { fields } => {
+                out.push_str("@RG")
+                for f in fields {
+                    out.push_byte(9u8)
+                    out.push_str(f.0)
+                    out.push_byte(58u8)
+                    out.push_str(f.1)
+                }
+                out.push_byte(10u8)
+            },
+            .Program { fields } => {
+                out.push_str("@PG")
+                for f in fields {
+                    out.push_byte(9u8)
+                    out.push_str(f.0)
+                    out.push_byte(58u8)
+                    out.push_str(f.1)
+                }
+                out.push_byte(10u8)
+            },
+            .Comment(text) => {
+                out.push_str("@CO\t")
+                out.push_str(text)
+                out.push_byte(10u8)
+            },
+        }
+    }
+
+    for rec in doc.records {
+        write_sam_record_into(mut out, rec)
+        out.push_byte(10u8)
+    }
+
+    out.to_str() ?? ""
+}

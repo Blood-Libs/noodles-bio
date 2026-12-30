@@ -1,0 +1,1282 @@
+/// VCF 4.3 (Variant Call Format) parser and writer: full meta-information headers
+/// (`##fileformat`, `##INFO`, `##FORMAT`, `##FILTER`, `##contig`, `##ALT`, `#CHROM`),
+/// typed INFO fields, sample FORMAT/GT genotype parser (ploidy, phasing, zygosity),
+/// and automatic `VariantKind` classification.
+namespace noodles_bio
+
+/// Cardinality specification (`Number=...`) in VCF `##INFO` and `##FORMAT` headers.
+@derive(Copy, Eq, Show)
+pub enum VcfNumber {
+    /// Fixed count (`0`, `1`, `2`, ...).
+    Fixed(u32),
+    /// One value per alternate allele (`A`).
+    Allele,
+    /// One value per allele including the reference (`R`).
+    RefAllele,
+    /// One value per possible genotype (`G`).
+    Genotype,
+    /// Unknown or unbounded number of values (`.`).
+    Unknown,
+}
+
+/// Scalar value type (`Type=...`) in VCF `##INFO` and `##FORMAT` headers.
+@derive(Copy, Eq, Show)
+pub enum VcfValueType {
+    Integer,
+    Float,
+    Flag,
+    Character,
+    String,
+}
+
+/// Structured `##INFO=<...>` header metadata entry.
+@derive(Eq, Show)
+pub struct VcfInfoMeta {
+    pub id: str,
+    pub number: VcfNumber,
+    pub value_type: VcfValueType,
+    pub description: str,
+    pub extra: Vec<(str, str)>,
+}
+
+/// Structured `##FORMAT=<...>` header metadata entry.
+@derive(Eq, Show)
+pub struct VcfFormatMeta {
+    pub id: str,
+    pub number: VcfNumber,
+    pub value_type: VcfValueType,
+    pub description: str,
+    pub extra: Vec<(str, str)>,
+}
+
+/// Structured `##FILTER=<...>` header metadata entry.
+@derive(Eq, Show)
+pub struct VcfFilterMeta {
+    pub id: str,
+    pub description: str,
+    pub extra: Vec<(str, str)>,
+}
+
+/// Structured `##contig=<...>` header metadata entry.
+@derive(Eq, Show)
+pub struct VcfContigMeta {
+    pub id: str,
+    pub length: Option<u64>,
+    pub extra: Vec<(str, str)>,
+}
+
+/// Structured `##ALT=<...>` header metadata entry.
+@derive(Eq, Show)
+pub struct VcfAltMeta {
+    pub id: str,
+    pub description: str,
+    pub extra: Vec<(str, str)>,
+}
+
+/// Complete VCF 4.3 header including structured metadata, generic `##key=value` lines, and sample names.
+@derive(Eq, Show)
+pub struct VcfHeader {
+    pub file_format: str,
+    pub infos: Vec<VcfInfoMeta>,
+    pub formats: Vec<VcfFormatMeta>,
+    pub filters: Vec<VcfFilterMeta>,
+    pub contigs: Vec<VcfContigMeta>,
+    pub alts: Vec<VcfAltMeta>,
+    pub other_meta: Vec<(str, str)>,
+    pub sample_names: Vec<str>,
+}
+
+/// Typed value stored for a single VCF `INFO` entry.
+@derive(Eq, Show)
+pub enum VcfInfoValue {
+    /// Presence-only boolean flag (no `=value`).
+    Flag,
+    /// Single signed integer value (`Number=1`, `Type=Integer`).
+    Int(i64),
+    /// Multi-value signed integers (`Type=Integer`, `.` -> `.None`).
+    Ints(Vec<Option<i64>>),
+    /// Single finite float value (`Number=1`, `Type=Float`).
+    Float(f64),
+    /// Multi-value finite floats (`Type=Float`, `.` -> `.None`).
+    Floats(Vec<Option<f64>>),
+    /// Single ASCII character (`Number=1`, `Type=Character`).
+    Char(u8),
+    /// Multi-value characters (`Type=Character`, `.` -> `.None`).
+    Chars(Vec<Option<u8>>),
+    /// Single string value (`Number=1`, `Type=String`, or undeclared `INFO` key).
+    Str(str),
+    /// Multi-value strings (`Type=String`, `.` -> `.None`).
+    Strs(Vec<Option<str>>),
+}
+
+/// A single `KEY` or `KEY=VALUE` entry in a VCF record's `INFO` column.
+@derive(Eq, Show)
+pub struct VcfInfoEntry {
+    pub key: str,
+    pub value: VcfInfoValue,
+}
+
+/// A single allele call inside a VCF `GT` genotype field.
+@derive(Copy, Eq, Show)
+pub struct VcfAllele {
+    /// `0` = REF, `1..` = ALT index, `.None` = missing (`.`).
+    pub index: Option<u32>,
+    /// `true` if preceded by `|` (phased), `false` if first allele or preceded by `/` (unphased).
+    pub phased: bool,
+}
+
+/// Zygosity classification of a VCF `GT` genotype.
+@derive(Copy, Eq, Show)
+pub enum VcfZygosity {
+    /// All called alleles are reference (`0/0`, `0|0`, `0`).
+    HomRef,
+    /// Contains at least two distinct called alleles (`0/1`, `1|0`, `1/2`).
+    Het,
+    /// All called alleles share the same non-reference index (`1/1`, `2|2`, `1`).
+    HomAlt,
+    /// No called alleles or partially missing call (`./.`, `.`, `0/.`).
+    Missing,
+}
+
+/// Parsed VCF `GT` genotype value (e.g. `0/1`, `1|0`, `./.`, `0/1|2`).
+@derive(Eq, Show)
+pub struct VcfGenotype {
+    pub alleles: Vec<VcfAllele>,
+}
+
+/// A single sample column (`:`-separated values corresponding to `VcfRecord.format`).
+@derive(Eq, Show)
+pub struct VcfSample {
+    pub values: Vec<str>,
+}
+
+/// Automatic biological classification of a `(REF, ALT)` allele pair.
+@derive(Copy, Eq, Show)
+pub enum VariantKind {
+    /// Single-nucleotide variant (`len(REF) == 1 && len(ALT) == 1 && REF != ALT`).
+    Snv,
+    /// Multi-nucleotide variant (`len(REF) == len(ALT) > 1 && REF != ALT`).
+    Mnv,
+    /// Pure insertion into the reference.
+    Insertion,
+    /// Pure deletion from the reference.
+    Deletion,
+    /// Complex insertion/deletion substitution of unequal lengths.
+    Indel,
+    /// Symbolic allele (`<DEL>`, `<INS>`, `*`, breakends `[` / `]`).
+    Symbolic,
+    /// Reference / no-call allele (`.` or identical to `REF`).
+    Ref,
+}
+
+/// A single VCF 4.3 variant record.
+@derive(Eq, Show)
+pub struct VcfRecord {
+    pub chrom: str,
+    pub pos: u64,
+    pub ids: Vec<str>,
+    pub ref_bases: str,
+    pub alt_bases: Vec<str>,
+    pub qual: Option<f64>,
+    pub filters: Vec<str>,
+    pub info: Vec<VcfInfoEntry>,
+    pub format: Vec<str>,
+    pub samples: Vec<VcfSample>,
+}
+
+/// A complete parsed VCF 4.3 document (header + records).
+@derive(Eq, Show)
+pub struct VcfDocument {
+    pub header: VcfHeader,
+    pub records: Vec<VcfRecord>,
+}
+
+/// Return `true` iff the record passed all filters (`FILTER` is `PASS`).
+pub fn VcfRecord.is_pass(r: VcfRecord) -> bool {
+    r.filters.len() == 1u64 && r.filters[0u64] == "PASS"
+}
+
+/// Look up an `INFO` entry value by `key`.
+pub fn VcfRecord.get_info(r: VcfRecord, key: str) -> Option<VcfInfoValue> {
+    for entry in r.info {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a `FORMAT` field value for this sample given the record's `format` keys.
+pub fn VcfSample.get_field(s: VcfSample, format: [str], key: str) -> Option<str> {
+    for i in 0u64..format.len() {
+        if format[i] == key {
+            if i < s.values.len() {
+                return .Some(s.values[i].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Parse the `GT` field of this sample, if `GT` is present in `format`.
+pub fn VcfSample.genotype(s: VcfSample, format: [str]) -> Option<VcfGenotype> fails { BioError } {
+    let .Some(raw_gt) = s.get_field(format, "GT") else { return .None }
+    .Some(parse_vcf_genotype(raw_gt)?)
+}
+
+/// Number of alleles (ploidy) in this genotype (e.g. `2` for `0/1`, `1` for `1`).
+pub fn VcfGenotype.ploidy(gt: VcfGenotype) -> u64 {
+    gt.alleles.len()
+}
+
+/// Return `true` iff `ploidy >= 2` and every allele separator is phased (`|`).
+pub fn VcfGenotype.is_phased(gt: VcfGenotype) -> bool {
+    if gt.alleles.len() < 2u64 { return false }
+    for i in 1u64..gt.alleles.len() {
+        if !gt.alleles[i].phased { return false }
+    }
+    true
+}
+
+/// Return `true` iff all alleles in this genotype are missing (`.`).
+pub fn VcfGenotype.is_missing(gt: VcfGenotype) -> bool {
+    if gt.alleles.len() == 0u64 { return true }
+    for a in gt.alleles {
+        if a.index.is_some() { return false }
+    }
+    true
+}
+
+/// Classify genotype zygosity (`HomRef`, `Het`, `HomAlt`, or `Missing`).
+pub fn VcfGenotype.zygosity(gt: VcfGenotype) -> VcfZygosity {
+    if gt.alleles.len() == 0u64 { return .Missing }
+    let has_missing: bool = false
+    let first_called: Option<u32> = .None
+    let has_distinct: bool = false
+
+    for a in gt.alleles {
+        match a.index {
+            .None => { has_missing = true },
+            .Some(idx) => {
+                match first_called {
+                    .None => { first_called = .Some(idx) },
+                    .Some(f) => {
+                        if idx != f { has_distinct = true }
+                    },
+                }
+            },
+        }
+    }
+
+    if has_distinct { return .Het }
+    if has_missing { return .Missing }
+    match first_called {
+        .None => .Missing,
+        .Some(0u32) => .HomRef,
+        .Some(_) => .HomAlt,
+    }
+}
+
+/// Format a `VcfGenotype` back to canonical VCF `GT` syntax (e.g. `0/1`, `1|0`, `./.`).
+pub fn VcfGenotype.format(gt: VcfGenotype) -> str {
+    if gt.alleles.len() == 0u64 { return "." }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..gt.alleles.len() {
+        let a: VcfAllele = gt.alleles[i]
+        if i > 0u64 {
+            out.push_byte(if a.phased { 124u8 } else { 47u8 })
+        }
+        match a.index {
+            .None => out.push_byte(46u8),
+            .Some(idx) => out.push_u64(idx.to_u64()),
+        }
+    }
+    out.to_str() ?? "."
+}
+
+/// Parse a VCF `GT` genotype string (`0/1`, `1|0`, `./.`, `0/1|2`, `1`, etc.).
+pub fn parse_vcf_genotype(s: str) -> VcfGenotype fails { BioError } {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        fail .InvalidVcfGenotype { line: 1u64 }
+    }
+    let alleles: Vec<VcfAllele> = Vec.new<VcfAllele>()
+    let pos: u64 = 0u64
+    let next_phased: bool = false
+
+    while pos < raw.len() {
+        let tok_start: u64 = pos
+        while pos < raw.len() && raw[pos] != 47u8 && raw[pos] != 124u8 {
+            pos += 1u64
+        }
+        if pos == tok_start {
+            fail .InvalidVcfGenotype { line: 1u64 }
+        }
+        let tok: [u8] = raw[tok_start..pos]
+        let idx: Option<u32> = if bytes_eq(tok, ".") {
+            .None
+        } else {
+            let v: u64 = try { parse_u64_bytes_strict(tok, 1u64)? } catch {
+                _ => fail .InvalidVcfGenotype { line: 1u64 }
+            }
+            if v > std.u32.MAX.to_u64() {
+                fail .InvalidVcfGenotype { line: 1u64 }
+            }
+            .Some(v.to_u32())
+        }
+        alleles.push(VcfAllele { index: idx, phased: next_phased })
+
+        if pos < raw.len() {
+            next_phased = raw[pos] == 124u8
+            pos += 1u64
+            if pos >= raw.len() {
+                // Trailing '/' or '|' with no allele after it.
+                fail .InvalidVcfGenotype { line: 1u64 }
+            }
+        }
+    }
+
+    VcfGenotype { alleles }
+}
+
+/// Classify a single `(ref_bases, alt)` allele pair into its biological `VariantKind`.
+pub fn classify_allele(ref_bases: str, alt: str) -> VariantKind {
+    let rb: [u8] = ref_bases
+    let ab: [u8] = alt
+    if ab.len() == 0u64 || bytes_eq(ab, ".") {
+        return .Ref
+    }
+    if bytes_eq(ab, "*") || ab[0u64] == 60u8 {
+        return .Symbolic
+    }
+    // VCF 4.3 breakend notation contains '[' or ']'.
+    for i in 0u64..ab.len() {
+        if ab[i] == 91u8 || ab[i] == 93u8 {
+            return .Symbolic
+        }
+    }
+    if bytes_eq(rb, ab) {
+        return .Ref
+    }
+    if rb.len() == 1u64 && ab.len() == 1u64 {
+        return .Snv
+    }
+    if rb.len() == ab.len() {
+        return .Mnv
+    }
+
+    // Trim shared prefix and suffix (canonical parsimony trimming) to separate pure Insertion/Deletion from complex Indel.
+    let prefix: u64 = 0u64
+    let min_len: u64 = if rb.len() < ab.len() { rb.len() } else { ab.len() }
+    while prefix < min_len && rb[prefix] == ab[prefix] {
+        prefix += 1u64
+    }
+    let r_end: u64 = rb.len()
+    let a_end: u64 = ab.len()
+    while r_end > prefix && a_end > prefix && rb[r_end - 1u64] == ab[a_end - 1u64] {
+        r_end -= 1u64
+        a_end -= 1u64
+    }
+
+    let r_rem: u64 = r_end - prefix
+    let a_rem: u64 = a_end - prefix
+    if r_rem == 0u64 && a_rem > 0u64 {
+        return .Insertion
+    }
+    if a_rem == 0u64 && r_rem > 0u64 {
+        return .Deletion
+    }
+    .Indel
+}
+
+/// Classify all alternate alleles of a `VcfRecord`.
+pub fn VcfRecord.variant_kinds(r: VcfRecord) -> Vec<VariantKind> {
+    let out: Vec<VariantKind> = Vec.with_capacity<VariantKind>(r.alt_bases.len())
+    for alt in r.alt_bases {
+        out.push(classify_allele(r.ref_bases, alt))
+    }
+    out
+}
+
+/// Classify the primary (first) alternate allele of a `VcfRecord`, or `.Ref` if `alt_bases` is empty.
+pub fn VcfRecord.primary_variant_kind(r: VcfRecord) -> VariantKind {
+    if r.alt_bases.len() == 0u64 { return .Ref }
+    classify_allele(r.ref_bases, r.alt_bases[0u64])
+}
+
+// --- VCF Header Parsers ---
+
+/// Parse `VcfNumber` (`A`, `R`, `G`, `.`, or non-negative integer).
+priv fn parse_vcf_number(s: str, line_no: u64) -> VcfNumber fails { BioError } {
+    if s == "A" { return .Allele }
+    if s == "R" { return .RefAllele }
+    if s == "G" { return .Genotype }
+    if s == "." { return .Unknown }
+    let raw: [u8] = s
+    let n: u64 = try { parse_u64_bytes_strict(raw, line_no)? } catch {
+        _ => fail .InvalidVcfHeader { line: line_no }
+    }
+    if n > std.u32.MAX.to_u64() {
+        fail .InvalidVcfHeader { line: line_no }
+    }
+    .Fixed(n.to_u32())
+}
+
+/// Format `VcfNumber` into VCF header notation.
+priv fn push_vcf_number(mut out: std.bytes.Bytes, n: VcfNumber) {
+    match n {
+        .Fixed(k) => out.push_u64(k.to_u64()),
+        .Allele => out.push_byte(65u8),
+        .RefAllele => out.push_byte(82u8),
+        .Genotype => out.push_byte(71u8),
+        .Unknown => out.push_byte(46u8),
+    }
+}
+
+/// Parse `VcfValueType` (`Integer`, `Float`, `Flag`, `Character`, `String`).
+priv fn parse_vcf_value_type(s: str, line_no: u64) -> VcfValueType fails { BioError } {
+    if s == "Integer" { return .Integer }
+    if s == "Float" { return .Float }
+    if s == "Flag" { return .Flag }
+    if s == "Character" { return .Character }
+    if s == "String" { return .String }
+    fail .InvalidVcfHeader { line: line_no }
+}
+
+/// Format `VcfValueType` into VCF header notation.
+priv fn vcf_value_type_str(t: VcfValueType) -> str {
+    match t {
+        .Integer => "Integer",
+        .Float => "Float",
+        .Flag => "Flag",
+        .Character => "Character",
+        .String => "String",
+    }
+}
+
+/// Parse structured `<KEY=VAL,KEY2="ESCAPED",...>` fields inside a VCF meta line.
+priv fn parse_vcf_structured_map(val: [u8], line_no: u64, byte_offset: u64) -> Vec<(str, str)> fails { BioError } {
+    if val.len() < 2u64 || val[0u64] != 60u8 || val[val.len() - 1u64] != 62u8 {
+        fail .InvalidVcfHeader { line: line_no }
+    }
+    let inner: [u8] = val[1u64..(val.len() - 1u64)]
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    let pos: u64 = 0u64
+
+    while pos < inner.len() {
+        let kstart: u64 = pos
+        while pos < inner.len() && inner[pos] != 61u8 && inner[pos] != 44u8 {
+            pos += 1u64
+        }
+        if pos == kstart || pos >= inner.len() || inner[pos] != 61u8 {
+            fail .InvalidVcfHeader { line: line_no }
+        }
+        let key: str = bytes_to_str(inner[kstart..pos], byte_offset + 1u64 + kstart)?
+        pos += 1u64 // consume '='
+
+        let parsed_val: str = if pos < inner.len() && inner[pos] == 34u8 {
+            // Quoted string with \" and \\ escapes.
+            pos += 1u64
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while pos < inner.len() {
+                let b: u8 = inner[pos]
+                if b == 92u8 {
+                    if pos + 1u64 >= inner.len() {
+                        fail .InvalidVcfHeader { line: line_no }
+                    }
+                    let esc: u8 = inner[pos + 1u64]
+                    if esc == 34u8 || esc == 92u8 {
+                        buf.push_byte(esc)
+                        pos += 2u64
+                    } else {
+                        fail .InvalidVcfHeader { line: line_no }
+                    }
+                } else if b == 34u8 {
+                    pos += 1u64
+                    closed = true
+                    break
+                } else {
+                    buf.push_byte(b)
+                    pos += 1u64
+                }
+            }
+            if !closed {
+                fail .InvalidVcfHeader { line: line_no }
+            }
+            try { buf.to_str()? } catch {
+                std.Malformed { at } => fail .InvalidUtf8 { at: byte_offset + at }
+            }
+        } else {
+            let vstart: u64 = pos
+            while pos < inner.len() && inner[pos] != 44u8 {
+                pos += 1u64
+            }
+            bytes_to_str(inner[vstart..pos], byte_offset + 1u64 + vstart)?
+        }
+
+        pairs.push((key, parsed_val))
+
+        if pos < inner.len() {
+            if inner[pos] != 44u8 {
+                fail .InvalidVcfHeader { line: line_no }
+            }
+            pos += 1u64
+            if pos >= inner.len() {
+                fail .InvalidVcfHeader { line: line_no }
+            }
+        }
+    }
+
+    pairs
+}
+
+/// Write a quoted VCF header string escaping `\` and `"`.
+priv fn push_vcf_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34u8)
+}
+
+/// Write an extra `KEY=VAL` header map field, quoting if it contains `,`, `>`, `"`, `\`, or spaces.
+priv fn push_vcf_extra_field(mut out: std.bytes.Bytes, k: str, v: str) {
+    out.push_byte(44u8)
+    out.push_str(k)
+    out.push_byte(61u8)
+    let raw: [u8] = v
+    let need_quote: bool = raw.len() == 0u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b == 44u8 || b == 62u8 || b == 34u8 || b == 92u8 || is_ascii_ws(b) {
+            need_quote = true
+            break
+        }
+    }
+    if need_quote {
+        push_vcf_quoted(mut out, v)
+    } else {
+        out.push_str(v)
+    }
+}
+
+/// Parse a `##INFO=<...>` or `##FORMAT=<...>` metadata line.
+priv fn parse_vcf_info_or_format(
+    move pairs: Vec<(str, str)>,
+    is_format: bool,
+    line_no: u64,
+) -> (str, VcfNumber, VcfValueType, str, Vec<(str, str)>) fails { BioError } {
+    let id: Option<str> = .None
+    let number: Option<VcfNumber> = .None
+    let vtype: Option<VcfValueType> = .None
+    let desc: Option<str> = .None
+    let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+
+    for p in move pairs {
+        let (k, v): (str, str) = p
+        if k == "ID" {
+            id = .Some(v)
+        } else if k == "Number" {
+            number = .Some(parse_vcf_number(v, line_no)?)
+        } else if k == "Type" {
+            vtype = .Some(parse_vcf_value_type(v, line_no)?)
+        } else if k == "Description" {
+            desc = .Some(v)
+        } else {
+            extra.push((k, v))
+        }
+    }
+
+    let .Some(id_val) = id else { fail .InvalidVcfHeader { line: line_no } }
+    let .Some(num_val) = number else { fail .InvalidVcfHeader { line: line_no } }
+    let .Some(ty_val) = vtype else { fail .InvalidVcfHeader { line: line_no } }
+    let .Some(desc_val) = desc else { fail .InvalidVcfHeader { line: line_no } }
+    if id_val.is_empty() { fail .InvalidVcfHeader { line: line_no } }
+    if is_format && ty_val is .Flag {
+        // VCF 4.3 §1.4.2: FORMAT fields may not have Type=Flag.
+        fail .InvalidVcfHeader { line: line_no }
+    }
+    (id_val, num_val, ty_val, desc_val, extra)
+}
+
+/// Find a declared `VcfInfoMeta` in `header` by `key`.
+priv fn find_vcf_info_meta(header: VcfHeader, key: str) -> Option<(VcfNumber, VcfValueType)> {
+    for meta in header.infos {
+        if meta.id == key {
+            return .Some((meta.number, meta.value_type))
+        }
+    }
+    .None
+}
+
+/// Parse a single typed VCF `INFO` entry using header metadata when available.
+priv fn parse_vcf_info_entry(entry: [u8], header: VcfHeader, line_no: u64, byte_offset: u64) -> VcfInfoEntry fails { BioError } {
+    if entry.len() == 0u64 { fail .InvalidVcfRecord { line: line_no } }
+    match find_byte_from(entry, 61u8, 0u64) {
+        .None => {
+            let key: str = bytes_to_str(entry, byte_offset)?
+            if key.is_empty() { fail .InvalidVcfRecord { line: line_no } }
+            if find_vcf_info_meta(header, key) is .Some((_, ty)) {
+                if !(ty is .Flag) {
+                    fail .InvalidVcfRecord { line: line_no }
+                }
+            }
+            VcfInfoEntry { key, value: .Flag }
+        },
+        .Some(eq_pos) => {
+            if eq_pos == 0u64 { fail .InvalidVcfRecord { line: line_no } }
+            let key: str = bytes_to_str(entry[0u64..eq_pos], byte_offset)?
+            let val_raw: [u8] = entry[(eq_pos + 1u64)..entry.len()]
+            let meta_opt: Option<(VcfNumber, VcfValueType)> = find_vcf_info_meta(header, key)
+            let value: VcfInfoValue = match meta_opt {
+                .None => .Str(bytes_to_str(val_raw, byte_offset + eq_pos + 1u64)?),
+                .Some((num, ty)) => {
+                    let is_single: bool = num is .Fixed(1u32)
+                    match ty {
+                        .Flag => fail .InvalidVcfRecord { line: line_no },
+                        .Integer => {
+                            if is_single && !bytes_eq(val_raw, ".") {
+                                .Int(parse_i64_bytes_strict(val_raw, line_no)?)
+                            } else {
+                                let parts: Vec<(u64, u64)> = split_byte_ranges(val_raw, 44u8)
+                                let vs: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(parts.len())
+                                for p in parts {
+                                    let (a, b): (u64, u64) = p
+                                    let sl: [u8] = val_raw[a..b]
+                                    if bytes_eq(sl, ".") {
+                                        vs.push(.None)
+                                    } else {
+                                        vs.push(.Some(parse_i64_bytes_strict(sl, line_no)?))
+                                    }
+                                }
+                                .Ints(vs)
+                            }
+                        },
+                        .Float => {
+                            if is_single && !bytes_eq(val_raw, ".") {
+                                .Float(parse_finite_f64_bytes(val_raw, line_no)?)
+                            } else {
+                                let parts: Vec<(u64, u64)> = split_byte_ranges(val_raw, 44u8)
+                                let vs: Vec<Option<f64>> = Vec.with_capacity<Option<f64>>(parts.len())
+                                for p in parts {
+                                    let (a, b): (u64, u64) = p
+                                    let sl: [u8] = val_raw[a..b]
+                                    if bytes_eq(sl, ".") {
+                                        vs.push(.None)
+                                    } else {
+                                        vs.push(.Some(parse_finite_f64_bytes(sl, line_no)?))
+                                    }
+                                }
+                                .Floats(vs)
+                            }
+                        },
+                        .Character => {
+                            if is_single && val_raw.len() == 1u64 && val_raw[0u64] != 46u8 {
+                                .Char(val_raw[0u64])
+                            } else {
+                                let parts: Vec<(u64, u64)> = split_byte_ranges(val_raw, 44u8)
+                                let vs: Vec<Option<u8>> = Vec.with_capacity<Option<u8>>(parts.len())
+                                for p in parts {
+                                    let (a, b): (u64, u64) = p
+                                    let sl: [u8] = val_raw[a..b]
+                                    if bytes_eq(sl, ".") {
+                                        vs.push(.None)
+                                    } else if sl.len() == 1u64 {
+                                        vs.push(.Some(sl[0u64]))
+                                    } else {
+                                        fail .InvalidVcfRecord { line: line_no }
+                                    }
+                                }
+                                .Chars(vs)
+                            }
+                        },
+                        .String => {
+                            if is_single {
+                                .Str(bytes_to_str(val_raw, byte_offset + eq_pos + 1u64)?)
+                            } else {
+                                let parts: Vec<(u64, u64)> = split_byte_ranges(val_raw, 44u8)
+                                let vs: Vec<Option<str>> = Vec.with_capacity<Option<str>>(parts.len())
+                                for p in parts {
+                                    let (a, b): (u64, u64) = p
+                                    let sl: [u8] = val_raw[a..b]
+                                    if bytes_eq(sl, ".") {
+                                        vs.push(.None)
+                                    } else {
+                                        vs.push(.Some(bytes_to_str(sl, byte_offset + eq_pos + 1u64 + a)?))
+                                    }
+                                }
+                                .Strs(vs)
+                            }
+                        },
+                    }
+                },
+            }
+            VcfInfoEntry { key, value }
+        },
+    }
+}
+
+/// Parse a single tab-separated VCF 4.3 record line given its `VcfHeader`.
+priv fn parse_vcf_record_bytes(line: [u8], header: VcfHeader, line_no: u64, byte_offset: u64) -> VcfRecord fails { BioError } {
+    let cols: Vec<(u64, u64)> = split_byte_ranges(line, 9u8)
+    let expected_cols: u64 = if header.sample_names.len() == 0u64 {
+        8u64
+    } else {
+        9u64 + header.sample_names.len()
+    }
+    if cols.len() < 8u64 || cols.len() != expected_cols {
+        fail .InvalidVcfRecord { line: line_no }
+    }
+
+    let (c0a, c0b): (u64, u64) = cols[0u64]
+    let (c1a, c1b): (u64, u64) = cols[1u64]
+    let (c2a, c2b): (u64, u64) = cols[2u64]
+    let (c3a, c3b): (u64, u64) = cols[3u64]
+    let (c4a, c4b): (u64, u64) = cols[4u64]
+    let (c5a, c5b): (u64, u64) = cols[5u64]
+    let (c6a, c6b): (u64, u64) = cols[6u64]
+    let (c7a, c7b): (u64, u64) = cols[7u64]
+
+    if c0a == c0b || c3a == c3b || c4a == c4b || c6a == c6b || c7a == c7b {
+        fail .InvalidVcfRecord { line: line_no }
+    }
+
+    let chrom: str = bytes_to_str(line[c0a..c0b], byte_offset + c0a)?
+    let pos: u64 = parse_u64_bytes_strict(line[c1a..c1b], line_no)?
+
+    // IDs
+    let id_raw: [u8] = line[c2a..c2b]
+    let ids: Vec<str> = Vec.new<str>()
+    if id_raw.len() == 0u64 { fail .InvalidVcfRecord { line: line_no } }
+    if !bytes_eq(id_raw, ".") {
+        let parts: Vec<(u64, u64)> = split_byte_ranges(id_raw, 59u8)
+        for p in parts {
+            let (a, b): (u64, u64) = p
+            if a == b { fail .InvalidVcfRecord { line: line_no } }
+            ids.push(bytes_to_str(id_raw[a..b], byte_offset + c2a + a)?)
+        }
+    }
+
+    // REF
+    let ref_slice: [u8] = line[c3a..c3b]
+    for i in 0u64..ref_slice.len() {
+        let b: u8 = ref_slice[i]
+        if is_ascii_ws(b) { fail .InvalidVcfRecord { line: line_no } }
+    }
+    let ref_bases: str = bytes_to_str(ref_slice, byte_offset + c3a)?
+
+    // ALT
+    let alt_raw: [u8] = line[c4a..c4b]
+    let alt_bases: Vec<str> = Vec.new<str>()
+    if !bytes_eq(alt_raw, ".") {
+        let parts: Vec<(u64, u64)> = split_byte_ranges(alt_raw, 44u8)
+        for p in parts {
+            let (a, b): (u64, u64) = p
+            if a == b { fail .InvalidVcfRecord { line: line_no } }
+            alt_bases.push(bytes_to_str(alt_raw[a..b], byte_offset + c4a + a)?)
+        }
+    }
+
+    // QUAL
+    let qual_raw: [u8] = line[c5a..c5b]
+    let qual: Option<f64> = if bytes_eq(qual_raw, ".") {
+        .None
+    } else {
+        let qv: f64 = parse_finite_f64_bytes(qual_raw, line_no)?
+        if qv < 0.0 { fail .InvalidVcfRecord { line: line_no } }
+        .Some(qv)
+    }
+
+    // FILTER
+    let flt_raw: [u8] = line[c6a..c6b]
+    let filters: Vec<str> = Vec.new<str>()
+    if !bytes_eq(flt_raw, ".") {
+        let parts: Vec<(u64, u64)> = split_byte_ranges(flt_raw, 59u8)
+        for p in parts {
+            let (a, b): (u64, u64) = p
+            if a == b { fail .InvalidVcfRecord { line: line_no } }
+            filters.push(bytes_to_str(flt_raw[a..b], byte_offset + c6a + a)?)
+        }
+    }
+
+    // INFO
+    let info_raw: [u8] = line[c7a..c7b]
+    let info: Vec<VcfInfoEntry> = Vec.new<VcfInfoEntry>()
+    if !bytes_eq(info_raw, ".") {
+        let parts: Vec<(u64, u64)> = split_byte_ranges(info_raw, 59u8)
+        for p in parts {
+            let (a, b): (u64, u64) = p
+            info.push(parse_vcf_info_entry(info_raw[a..b], header, line_no, byte_offset + c7a + a)?)
+        }
+    }
+
+    // FORMAT + SAMPLES
+    let format: Vec<str> = Vec.new<str>()
+    let samples: Vec<VcfSample> = Vec.new<VcfSample>()
+    if cols.len() >= 9u64 {
+        let (fa, fb): (u64, u64) = cols[8u64]
+        let fmt_raw: [u8] = line[fa..fb]
+        if fmt_raw.len() == 0u64 { fail .InvalidVcfRecord { line: line_no } }
+        let fparts: Vec<(u64, u64)> = split_byte_ranges(fmt_raw, 58u8)
+        for p in fparts {
+            let (a, b): (u64, u64) = p
+            if a == b { fail .InvalidVcfRecord { line: line_no } }
+            format.push(bytes_to_str(fmt_raw[a..b], byte_offset + fa + a)?)
+        }
+        for s_idx in 9u64..cols.len() {
+            let (sa, sb): (u64, u64) = cols[s_idx]
+            let sraw: [u8] = line[sa..sb]
+            if sraw.len() == 0u64 { fail .InvalidVcfRecord { line: line_no } }
+            let sparts: Vec<(u64, u64)> = split_byte_ranges(sraw, 58u8)
+            if sparts.len() > format.len() {
+                fail .InvalidVcfRecord { line: line_no }
+            }
+            let vals: Vec<str> = Vec.with_capacity<str>(sparts.len())
+            for p in sparts {
+                let (a, b): (u64, u64) = p
+                vals.push(bytes_to_str(sraw[a..b], byte_offset + sa + a)?)
+            }
+            samples.push(VcfSample { values: vals })
+        }
+    }
+
+    VcfRecord {
+        chrom,
+        pos,
+        ids,
+        ref_bases,
+        alt_bases,
+        qual,
+        filters,
+        info,
+        format,
+        samples,
+    }
+}
+
+/// Parse a standalone VCF 4.3 record line using `header` for INFO typing and sample count validation.
+pub fn parse_vcf_record(line: str, header: VcfHeader) -> VcfRecord fails { BioError } {
+    let raw: [u8] = strip_trailing_cr(line)
+    if raw.len() == 0u64 { fail .Empty }
+    parse_vcf_record_bytes(raw, header, 1u64, 0u64)?
+}
+
+/// Parse a complete VCF 4.3 document (headers + variant records) from raw bytes.
+pub fn parse_vcf_bytes(src: [u8]) -> VcfDocument fails { BioError } {
+    let file_format: str = ""
+    let has_fileformat: bool = false
+    let has_chrom_hdr: bool = false
+
+    let infos: Vec<VcfInfoMeta> = Vec.new<VcfInfoMeta>()
+    let formats: Vec<VcfFormatMeta> = Vec.new<VcfFormatMeta>()
+    let filters: Vec<VcfFilterMeta> = Vec.new<VcfFilterMeta>()
+    let contigs: Vec<VcfContigMeta> = Vec.new<VcfContigMeta>()
+    let alts: Vec<VcfAltMeta> = Vec.new<VcfAltMeta>()
+    let other_meta: Vec<(str, str)> = Vec.new<(str, str)>()
+    let sample_names: Vec<str> = Vec.new<str>()
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    let records_start_pos: u64 = src.len()
+
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        let line: [u8] = src[lo..hi]
+        pos = next_pos
+
+        if line.len() == 0u64 { continue }
+
+        if bytes_starts_with(line, "##") {
+            let body: [u8] = line[2u64..line.len()]
+            let .Some(eq_pos) = find_byte_from(body, 61u8, 0u64) else {
+                fail .InvalidVcfHeader { line: line_no }
+            }
+            if eq_pos == 0u64 { fail .InvalidVcfHeader { line: line_no } }
+            let key_bytes: [u8] = body[0u64..eq_pos]
+            let val_bytes: [u8] = body[(eq_pos + 1u64)..body.len()]
+            let val_off: u64 = lo + 2u64 + eq_pos + 1u64
+
+            if bytes_eq(key_bytes, "fileformat") {
+                if val_bytes.len() == 0u64 { fail .InvalidVcfHeader { line: line_no } }
+                file_format = bytes_to_str(val_bytes, val_off)?
+                has_fileformat = true
+            } else if bytes_eq(key_bytes, "INFO") {
+                let pairs: Vec<(str, str)> = parse_vcf_structured_map(val_bytes, line_no, val_off)?
+                let (id, number, value_type, description, extra) = parse_vcf_info_or_format(move pairs, false, line_no)?
+                infos.push(VcfInfoMeta { id, number, value_type, description, extra })
+            } else if bytes_eq(key_bytes, "FORMAT") {
+                let pairs: Vec<(str, str)> = parse_vcf_structured_map(val_bytes, line_no, val_off)?
+                let (id, number, value_type, description, extra) = parse_vcf_info_or_format(move pairs, true, line_no)?
+                formats.push(VcfFormatMeta { id, number, value_type, description, extra })
+            } else if bytes_eq(key_bytes, "FILTER") {
+                let pairs: Vec<(str, str)> = parse_vcf_structured_map(val_bytes, line_no, val_off)?
+                let fid: Option<str> = .None
+                let fdesc: Option<str> = .None
+                let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+                for p in move pairs {
+                    let (k, v): (str, str) = p
+                    if k == "ID" { fid = .Some(v) } else if k == "Description" { fdesc = .Some(v) } else { extra.push((k, v)) }
+                }
+                let .Some(id) = fid else { fail .InvalidVcfHeader { line: line_no } }
+                let .Some(description) = fdesc else { fail .InvalidVcfHeader { line: line_no } }
+                if id.is_empty() { fail .InvalidVcfHeader { line: line_no } }
+                filters.push(VcfFilterMeta { id, description, extra })
+            } else if bytes_eq(key_bytes, "contig") {
+                let pairs: Vec<(str, str)> = parse_vcf_structured_map(val_bytes, line_no, val_off)?
+                let cid: Option<str> = .None
+                let clen: Option<u64> = .None
+                let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+                for p in move pairs {
+                    let (k, v): (str, str) = p
+                    if k == "ID" {
+                        cid = .Some(v)
+                    } else if k == "length" {
+                        let vb: [u8] = v
+                        clen = .Some(parse_u64_bytes_strict(vb, line_no)?)
+                    } else {
+                        extra.push((k, v))
+                    }
+                }
+                let .Some(id) = cid else { fail .InvalidVcfHeader { line: line_no } }
+                if id.is_empty() { fail .InvalidVcfHeader { line: line_no } }
+                contigs.push(VcfContigMeta { id, length: clen, extra })
+            } else if bytes_eq(key_bytes, "ALT") {
+                let pairs: Vec<(str, str)> = parse_vcf_structured_map(val_bytes, line_no, val_off)?
+                let aid: Option<str> = .None
+                let adesc: Option<str> = .None
+                let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+                for p in move pairs {
+                    let (k, v): (str, str) = p
+                    if k == "ID" { aid = .Some(v) } else if k == "Description" { adesc = .Some(v) } else { extra.push((k, v)) }
+                }
+                let .Some(id) = aid else { fail .InvalidVcfHeader { line: line_no } }
+                let .Some(description) = adesc else { fail .InvalidVcfHeader { line: line_no } }
+                if id.is_empty() { fail .InvalidVcfHeader { line: line_no } }
+                alts.push(VcfAltMeta { id, description, extra })
+            } else {
+                let k: str = bytes_to_str(key_bytes, lo + 2u64)?
+                let v: str = bytes_to_str(val_bytes, val_off)?
+                other_meta.push((k, v))
+            }
+            continue
+        }
+
+        if bytes_starts_with(line, "#CHROM") {
+            let cols: Vec<(u64, u64)> = split_byte_ranges(line, 9u8)
+            if cols.len() < 8u64 { fail .InvalidVcfHeader { line: line_no } }
+            let want: [str; 8] = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]
+            for i in 0u64..8u64 {
+                let (a, b): (u64, u64) = cols[i]
+                let wb: [u8] = want[i]
+                if !bytes_eq(line[a..b], wb) {
+                    fail .InvalidVcfHeader { line: line_no }
+                }
+            }
+            if cols.len() > 8u64 {
+                if cols.len() < 10u64 { fail .InvalidVcfHeader { line: line_no } }
+                let (fa, fb): (u64, u64) = cols[8u64]
+                if !bytes_eq(line[fa..fb], "FORMAT") {
+                    fail .InvalidVcfHeader { line: line_no }
+                }
+                for s_idx in 9u64..cols.len() {
+                    let (sa, sb): (u64, u64) = cols[s_idx]
+                    if sa == sb { fail .InvalidVcfHeader { line: line_no } }
+                    sample_names.push(bytes_to_str(line[sa..sb], lo + sa)?)
+                }
+            }
+            has_chrom_hdr = true
+            records_start_pos = pos
+            break
+        }
+
+        // Non-header line before #CHROM header.
+        fail .MissingVcfHeader
+    }
+
+    if !has_fileformat || !has_chrom_hdr {
+        fail .MissingVcfHeader
+    }
+
+    let header: VcfHeader = VcfHeader {
+        file_format,
+        infos,
+        formats,
+        filters,
+        contigs,
+        alts,
+        other_meta,
+        sample_names,
+    }
+
+    let records: Vec<VcfRecord> = Vec.new<VcfRecord>()
+    pos = records_start_pos
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        pos = next_pos
+        if lo == hi { continue }
+        records.push(parse_vcf_record_bytes(src[lo..hi], header, line_no, lo)?)
+    }
+
+    VcfDocument { header, records }
+}
+
+/// Parse a complete VCF 4.3 document from UTF-8 text.
+pub fn parse_vcf(src: str) -> VcfDocument fails { BioError } {
+    let raw: [u8] = src
+    parse_vcf_bytes(raw)?
+}
+
+// --- VCF Writers ---
+
+/// Append a `VcfInfoEntry` into `out`.
+priv fn write_vcf_info_entry_into(mut out: std.bytes.Bytes, entry: VcfInfoEntry) {
+    out.push_str(entry.key)
+    match entry.value {
+        .Flag => {},
+        .Int(v) => {
+            out.push_byte(61u8)
+            out.push_i64(v)
+        },
+        .Ints(vs) => {
+            out.push_byte(61u8)
+            for i in 0u64..vs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                match vs[i] {
+                    .None => out.push_byte(46u8),
+                    .Some(v) => out.push_i64(v),
+                }
+            }
+        },
+        .Float(v) => {
+            out.push_byte(61u8)
+            push_f64_compact(mut out, v)
+        },
+        .Floats(vs) => {
+            out.push_byte(61u8)
+            for i in 0u64..vs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                match vs[i] {
+                    .None => out.push_byte(46u8),
+                    .Some(v) => push_f64_compact(mut out, v),
+                }
+            }
+        },
+        .Char(c) => {
+            out.push_byte(61u8)
+            out.push_byte(c)
+        },
+        .Chars(vs) => {
+            out.push_byte(61u8)
+            for i in 0u64..vs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                match vs[i] {
+                    .None => out.push_byte(46u8),
+                    .Some(c) => out.push_byte(c),
+                }
+            }
+        },
+        .Str(s) => {
+            out.push_byte(61u8)
+            out.push_str(s)
+        },
+        .Strs(vs) => {
+            out.push_byte(61u8)
+            for i in 0u64..vs.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                match vs[i] {
+                    .None => out.push_byte(46u8),
+                    .Some(s) => out.push_str(s),
+                }
+            }
+        },
+    }
+}
+
+/// Append a single `VcfRecord` (without trailing newline) into `out`.
+priv fn write_vcf_record_into(mut out: std.bytes.Bytes, rec: VcfRecord) {
+    out.push_str(rec.chrom)
+    out.push_byte(9u8)
+    out.push_u64(rec.pos)
+    out.push_byte(9u8)
+
+    if rec.ids.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.ids.len() {
+            if i > 0u64 { out.push_byte(59u8) }
+            out.push_str(rec.ids[i])
+        }
+    }
+    out.push_byte(9u8)
+
+    out.push_str(rec.ref_bases)
+    out.push_byte(9u8)
+
+    if rec.alt_bases.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.alt_bases.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str(rec.alt_bases[i])
+        }
+    }
+    out.push_byte(9u8)
+
+    if rec.qual is .Some(q) {
+        push_f64_compact(mut out, q)
+    } else {
+        out.push_byte(46u8)
+    }
+    out.push_byte(9u8)
+
+    if rec.filters.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.filters.len() {
+            if i > 0u64 { out.push_byte(59u8) }
+            out.push_str(rec.filters[i])
+        }
+    }
+    out.push_byte(9u8)
+
+    if rec.info.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.info.len() {
+            if i > 0u64 { out.push_byte(59u8) }
+            write_vcf_info_entry_into(mut out, rec.info[i])
+        }
+    }
+
+    if rec.format.len() > 0u64 {
+        out.push_byte(9u8)
+        for i in 0u64..rec.format.len() {
+            if i > 0u64 { out.push_byte(58u8) }
+            out.push_str(rec.format[i])
+        }
+        for sample in rec.samples {
+            out.push_byte(9u8)
+            for j in 0u64..sample.values.len() {
+                if j > 0u64 { out.push_byte(58u8) }
+                out.push_str(sample.values[j])
+            }
+        }
+    }
+}
+
+/// Serialize a single `VcfRecord` (without trailing newline).
+pub fn write_vcf_record(rec: VcfRecord) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_vcf_record_into(mut out, rec)
+    out.to_str() ?? ""
+}
+
+/// Serialize a complete VCF 4.3 document (header + all records).
+pub fn write_vcf(doc: VcfDocument) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hdr: VcfHeader = doc.header
+
+    out.push_str("##fileformat=")
+    out.push_str(hdr.file_format)
+    out.push_byte(10u8)
+
+    for m in hdr.other_meta {
+        let (k, v): (str, str) = m
+        out.push_str("##")
+        out.push_str(k)
+        out.push_byte(61u8)
+        out.push_str(v)
+        out.push_byte(10u8)
+    }
+
+    for flt in hdr.filters {
+        out.push_str("##FILTER=<ID=")
+        out.push_str(flt.id)
+        out.push_str(",Description=")
+        push_vcf_quoted(mut out, flt.description)
+        for ex in flt.extra {
+            push_vcf_extra_field(mut out, ex.0, ex.1)
+        }
+        out.push_str(">\n")
+    }
+
+    for info in hdr.infos {
+        out.push_str("##INFO=<ID=")
+        out.push_str(info.id)
+        out.push_str(",Number=")
+        push_vcf_number(mut out, info.number)
+        out.push_str(",Type=")
+        out.push_str(vcf_value_type_str(info.value_type))
+        out.push_str(",Description=")
+        push_vcf_quoted(mut out, info.description)
+        for ex in info.extra {
+            push_vcf_extra_field(mut out, ex.0, ex.1)
+        }
+        out.push_str(">\n")
+    }
+
+    for fmt in hdr.formats {
+        out.push_str("##FORMAT=<ID=")
+        out.push_str(fmt.id)
+        out.push_str(",Number=")
+        push_vcf_number(mut out, fmt.number)
+        out.push_str(",Type=")
+        out.push_str(vcf_value_type_str(fmt.value_type))
+        out.push_str(",Description=")
+        push_vcf_quoted(mut out, fmt.description)
+        for ex in fmt.extra {
+            push_vcf_extra_field(mut out, ex.0, ex.1)
+        }
+        out.push_str(">\n")
+    }
+
+    for alt in hdr.alts {
+        out.push_str("##ALT=<ID=")
+        out.push_str(alt.id)
+        out.push_str(",Description=")
+        push_vcf_quoted(mut out, alt.description)
+        for ex in alt.extra {
+            push_vcf_extra_field(mut out, ex.0, ex.1)
+        }
+        out.push_str(">\n")
+    }
+
+    for contig in hdr.contigs {
+        out.push_str("##contig=<ID=")
+        out.push_str(contig.id)
+        if contig.length is .Some(len) {
+            out.push_str(",length=")
+            out.push_u64(len)
+        }
+        for ex in contig.extra {
+            push_vcf_extra_field(mut out, ex.0, ex.1)
+        }
+        out.push_str(">\n")
+    }
+
+    out.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+    if hdr.sample_names.len() > 0u64 {
+        out.push_str("\tFORMAT")
+        for sname in hdr.sample_names {
+            out.push_byte(9u8)
+            out.push_str(sname)
+        }
+    }
+    out.push_byte(10u8)
+
+    for rec in doc.records {
+        write_vcf_record_into(mut out, rec)
+        out.push_byte(10u8)
+    }
+
+    out.to_str() ?? ""
+}

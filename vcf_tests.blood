@@ -1,0 +1,182 @@
+/// Unit and specification tests for VCF 4.3 headers, typed INFO values, sample FORMAT/GT
+/// genotype analysis (ploidy, phasing, zygosity), and VariantKind classification.
+namespace noodles_bio
+
+test "vcf: official HTS-specs VCF 4.3 example document parse, inspect, and lossless roundtrip" {
+    let vcf_src: str = "##fileformat=VCFv4.3\n"
+    vcf_src.push("##fileDate=20090805\n")
+    vcf_src.push("##source=myImputationProgramV3.1\n")
+    vcf_src.push("##reference=file:///seq/references/1000GenomesPilot-NCBI36.fasta\n")
+    vcf_src.push("##contig=<ID=20,length=62435964,assembly=B36,md5=f126cdf8a6e0c7f379d618ff66beb2da>\n")
+    vcf_src.push("##INFO=<ID=NS,Number=1,Type=Integer,Description=\"Number of Samples With Data\">\n")
+    vcf_src.push("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Total Depth\">\n")
+    vcf_src.push("##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele Frequency\">\n")
+    vcf_src.push("##INFO=<ID=AA,Number=1,Type=String,Description=\"Ancestral Allele\">\n")
+    vcf_src.push("##INFO=<ID=DB,Number=0,Type=Flag,Description=\"dbSNP membership, build 129\">\n")
+    vcf_src.push("##INFO=<ID=H2,Number=0,Type=Flag,Description=\"HapMap2 membership\">\n")
+    vcf_src.push("##FILTER=<ID=q10,Description=\"Quality below 10\">\n")
+    vcf_src.push("##FILTER=<ID=s50,Description=\"Less than 50% of samples have data\">\n")
+    vcf_src.push("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n")
+    vcf_src.push("##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n")
+    vcf_src.push("##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read Depth\">\n")
+    vcf_src.push("##FORMAT=<ID=HQ,Number=2,Type=Integer,Description=\"Haplotype Quality\">\n")
+    vcf_src.push("##ALT=<ID=DEL,Description=\"Deletion\">\n")
+    vcf_src.push("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNA00001\tNA00002\tNA00003\n")
+    vcf_src.push("20\t14370\trs6054257\tG\tA\t29\tPASS\tNS=3;DP=14;AF=0.5;DB;H2\tGT:GQ:DP:HQ\t0|0:48:1:51,51\t1|0:48:8:51,51\t1/1:43:5:.,.\n")
+    vcf_src.push("20\t17330\t.\tT\tA\t3\tq10\tNS=3;DP=11;AF=0.017\tGT:GQ:DP:HQ\t0|0:49:3:58,50\t0|1:3:5:65,3\t0/0:41:3\n")
+    vcf_src.push("20\t1110696\trs6040355\tA\tG,T\t67\tPASS\tNS=2;DP=10;AF=0.333,0.667;AA=T;DB\tGT:GQ:DP:HQ\t1|2:21:6:23,27\t2|1:2:0:18,2\t2/2:35:4\n")
+    vcf_src.push("20\t1230237\t.\tT\t.\t47\tPASS\tNS=3;DP=13;AA=T\tGT:GQ:DP:HQ\t0|0:54:7:56,60\t0|0:48:4:51,51\t0/0:61:2\n")
+    vcf_src.push("20\t1234567\tmicrosat1\tGTC\tG,GTCT\t50\tPASS\tNS=3;DP=9;AA=G\tGT:GQ:DP\t0/1:35:4\t0/2:17:2\t1/1:40:3\n")
+    vcf_src.push("20\t1235237\t.\tT\t<DEL>,*\t.\tPASS\tDP=5\tGT\t0/1\t./.\t1|1\n")
+
+    let doc: VcfDocument = parse_vcf(vcf_src)?
+    assert doc.header.file_format == "VCFv4.3"
+    assert doc.header.infos.len() == 6u64
+    assert doc.header.formats.len() == 4u64
+    assert doc.header.filters.len() == 2u64
+    assert doc.header.contigs.len() == 1u64
+    assert doc.header.contigs[0u64].length == .Some(62435964u64)
+    assert doc.header.alts.len() == 1u64
+    assert doc.header.sample_names.len() == 3u64
+    assert doc.records.len() == 6u64
+
+    // Record 0: rs6054257 G->A SNV
+    let r0: view VcfRecord = doc.records.get_view(0u64) ?? fail BioError.Empty
+    assert r0.chrom == "20"
+    assert r0.pos == 14370u64
+    assert r0.ids.len() == 1u64 && r0.ids[0u64] == "rs6054257"
+    assert r0.qual == .Some(29.0)
+    assert r0.is_pass()
+    assert r0.primary_variant_kind() == .Snv
+    assert r0.get_info("NS") == .Some(.Int(3i64))
+    assert r0.get_info("DP") == .Some(.Int(14i64))
+    assert r0.get_info("DB") == .Some(.Flag)
+    assert r0.get_info("H2") == .Some(.Flag)
+    assert r0.get_info("AF") == .Some(.Floats([.Some(0.5)]))
+
+    // Sample genotypes on Record 0
+    let gt0: VcfGenotype = r0.samples[0u64].genotype(r0.format.view_of())? ?? fail BioError.Empty
+    assert gt0.ploidy() == 2u64
+    assert gt0.is_phased()
+    assert gt0.zygosity() == .HomRef
+    assert gt0.format() == "0|0"
+
+    let gt1: VcfGenotype = r0.samples[1u64].genotype(r0.format.view_of())? ?? fail BioError.Empty
+    assert gt1.is_phased()
+    assert gt1.zygosity() == .Het
+    assert gt1.format() == "1|0"
+
+    let gt2: VcfGenotype = r0.samples[2u64].genotype(r0.format.view_of())? ?? fail BioError.Empty
+    assert !gt2.is_phased()
+    assert gt2.zygosity() == .HomAlt
+    assert gt2.format() == "1/1"
+
+    // Record 2: multi-allelic SNV + multi-float AF
+    let r2: view VcfRecord = doc.records.get_view(2u64) ?? fail BioError.Empty
+    assert r2.alt_bases.len() == 2u64
+    assert r2.variant_kinds() == [.Snv, .Snv]
+    assert r2.get_info("AF") == .Some(.Floats([.Some(0.333), .Some(0.667)]))
+    assert r2.get_info("AA") == .Some(.Str("T"))
+
+    // Record 3: reference call (ALT='.')
+    let r3: view VcfRecord = doc.records.get_view(3u64) ?? fail BioError.Empty
+    assert r3.alt_bases.len() == 0u64
+    assert r3.primary_variant_kind() == .Ref
+
+    // Record 4: Deletion (GTC->G) and Insertion (GTC->GTCT)
+    let r4: view VcfRecord = doc.records.get_view(4u64) ?? fail BioError.Empty
+    assert r4.variant_kinds() == [.Deletion, .Insertion]
+
+    // Record 5: Symbolic <DEL> and spanning deletion * + missing genotype ./.
+    let r5: view VcfRecord = doc.records.get_view(5u64) ?? fail BioError.Empty
+    assert r5.variant_kinds() == [.Symbolic, .Symbolic]
+    let gt5_1: VcfGenotype = r5.samples[1u64].genotype(r5.format.view_of())? ?? fail BioError.Empty
+    assert gt5_1.is_missing()
+    assert gt5_1.zygosity() == .Missing
+    assert gt5_1.format() == "./."
+
+    // Lossless write -> parse roundtrip
+    let wire: str = write_vcf(doc)
+    let reparsed: VcfDocument = parse_vcf(wire)?
+    assert reparsed == doc
+}
+
+test "vcf: VariantKind covers Snv, Mnv, Insertion, Deletion, Indel, Symbolic, and Ref" {
+    assert classify_allele("A", "G") == .Snv
+    assert classify_allele("AC", "GT") == .Mnv
+    assert classify_allele("A", "ATG") == .Insertion
+    assert classify_allele("ATG", "AATG") == .Insertion
+    assert classify_allele("ATG", "A") == .Deletion
+    assert classify_allele("ATCG", "AG") == .Deletion
+    assert classify_allele("ACG", "TT") == .Indel
+    assert classify_allele("AT", "GGG") == .Indel
+    assert classify_allele("A", "<DEL>") == .Symbolic
+    assert classify_allele("A", "<INS:ME:ALU>") == .Symbolic
+    assert classify_allele("A", "*") == .Symbolic
+    assert classify_allele("G", "G]17:198982]") == .Symbolic
+    assert classify_allele("A", ".") == .Ref
+    assert classify_allele("ACGT", "ACGT") == .Ref
+}
+
+test "vcf: genotype parser handles haploid, polyploid, mixed phasing, and rejects invalid GT" {
+    let g_hap0: VcfGenotype = parse_vcf_genotype("0")?
+    assert g_hap0.ploidy() == 1u64
+    assert !g_hap0.is_phased()
+    assert g_hap0.zygosity() == .HomRef
+
+    let g_hap1: VcfGenotype = parse_vcf_genotype("2")?
+    assert g_hap1.zygosity() == .HomAlt
+
+    let g_hap_miss: VcfGenotype = parse_vcf_genotype(".")?
+    assert g_hap_miss.is_missing()
+    assert g_hap_miss.zygosity() == .Missing
+
+    let g_partial: VcfGenotype = parse_vcf_genotype("0/.")?
+    assert !g_partial.is_missing()
+    assert g_partial.zygosity() == .Missing
+
+    let g_mixed: VcfGenotype = parse_vcf_genotype("0/1|2")?
+    assert g_mixed.ploidy() == 3u64
+    assert !g_mixed.is_phased()
+    assert g_mixed.zygosity() == .Het
+    assert g_mixed.format() == "0/1|2"
+
+    let g_big: VcfGenotype = parse_vcf_genotype("10|10")?
+    assert g_big.is_phased()
+    assert g_big.zygosity() == .HomAlt
+    assert g_big.format() == "10|10"
+
+    assert (try parse_vcf_genotype("")).is_err()
+    assert (try parse_vcf_genotype("0/")).is_err()
+    assert (try parse_vcf_genotype("/1")).is_err()
+    assert (try parse_vcf_genotype("0//1")).is_err()
+    assert (try parse_vcf_genotype("a/b")).is_err()
+}
+
+test "vcf: header string escapes (\\\", \\\\) and strict header/record validation" {
+    let vcf_esc: str = "##fileformat=VCFv4.3\n##INFO=<ID=NOTE,Number=1,Type=String,Description=\"Escaped \\\"quote\\\" and \\\\ slash\">\n##INFO=<ID=CH,Number=1,Type=Character,Description=\"Single char\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tC\t.\tPASS\tNOTE=hi;CH=Z\n"
+    let doc: VcfDocument = parse_vcf(vcf_esc)?
+    assert doc.header.infos[0u64].description == "Escaped \"quote\" and \\ slash"
+    assert doc.records[0u64].get_info("CH") == .Some(.Char(90u8))
+    assert parse_vcf(write_vcf(doc))? == doc
+
+    // Invalid escape sequence \n in header description
+    let bad_esc: Result<VcfDocument, BioError> = try parse_vcf("##fileformat=VCFv4.3\n##FILTER=<ID=f1,Description=\"bad\\nescape\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    assert bad_esc.is_err()
+
+    // FORMAT cannot have Type=Flag
+    let bad_fmt_flag: Result<VcfDocument, BioError> = try parse_vcf("##fileformat=VCFv4.3\n##FORMAT=<ID=FL,Number=0,Type=Flag,Description=\"illegal\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    assert bad_fmt_flag.is_err()
+
+    // Flag INFO cannot carry '=value'
+    let bad_flag_val: Result<VcfDocument, BioError> = try parse_vcf("##fileformat=VCFv4.3\n##INFO=<ID=DB,Number=0,Type=Flag,Description=\"dbSNP\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t1\t.\tA\tG\t.\tPASS\tDB=1\n")
+    assert bad_flag_val.is_err()
+
+    // Integer INFO cannot omit '=value'
+    let bad_int_flag: Result<VcfDocument, BioError> = try parse_vcf("##fileformat=VCFv4.3\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"depth\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t1\t.\tA\tG\t.\tPASS\tDP\n")
+    assert bad_int_flag.is_err()
+
+    // Missing #CHROM header
+    let missing_hdr: Result<VcfDocument, BioError> = try parse_vcf("##fileformat=VCFv4.3\nchr1\t1\t.\tA\tG\t.\tPASS\t.\n")
+    assert missing_hdr == .Err(.MissingVcfHeader)
+}

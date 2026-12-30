@@ -1,0 +1,280 @@
+/// Shared zero-allocation 256-byte lookup tables, ASCII byte classifiers, numeric parsers,
+/// and line/field scanning primitives for `noodles_bio`.
+namespace noodles_bio
+
+/// Sentinel for invalid hexadecimal byte decoding.
+priv const HEX_INVALID: u8 = 255u8
+
+/// Uppercase hexadecimal digits `0-9`, `A-F`.
+priv const HEX_UPPER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+/// 256-byte case-insensitive hex decode LUT (`0-9`, `A-F`, `a-f` -> `0..=15`, else `255`).
+priv const HEX_DECODE: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// 256-byte LUT for valid IUPAC DNA codes:
+/// `A, B, C, D, G, H, K, M, N, R, S, T, V, W, Y` (uppercase and lowercase).
+priv const DNA_IUPAC_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79: @(64)=0, A(65)=1, B(66)=1, C(67)=1, D(68)=1, E(69)=0, F(70)=0, G(71)=1,
+    //         H(72)=1, I(73)=0, J(74)=0, K(75)=1, L(76)=0, M(77)=1, N(78)=1, O(79)=0
+    0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 80..95: P(80)=0, Q(81)=0, R(82)=1, S(83)=1, T(84)=1, U(85)=0, V(86)=1, W(87)=1,
+    //         X(88)=0, Y(89)=1, Z(90)=0
+    0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111: `(96)=0, a(97)=1, b(98)=1, c(99)=1, d(100)=1, e(101)=0, f(102)=0, g(103)=1,
+    //          h(104)=1, i(105)=0, j(106)=0, k(107)=1, l(108)=0, m(109)=1, n(110)=1, o(111)=0
+    0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 112..127: p(112)=0, q(113)=0, r(114)=1, s(115)=1, t(116)=1, u(117)=0, v(118)=1, w(119)=1,
+    //           x(120)=0, y(121)=1, z(122)=0
+    0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// 256-byte LUT for case-preserving IUPAC DNA complement (`0` = invalid byte).
+/// Supports A<->T, C<->G, U->A, R<->Y, S<->S, W<->W, K<->M, B<->V, D<->H, N<->N (both cases).
+priv const DNA_COMPLEMENT_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79: @=0, A->T(84), B->V(86), C->G(71), D->H(72), E=0, F=0, G->C(67),
+    //         H->D(68), I=0, J=0, K->M(77), L=0, M->K(75), N->N(78), O=0
+    0u8, 84u8, 86u8, 71u8, 72u8, 0u8, 0u8, 67u8, 68u8, 0u8, 0u8, 77u8, 0u8, 75u8, 78u8, 0u8,
+    // 80..95: P=0, Q=0, R->Y(89), S->S(83), T->A(65), U->A(65), V->B(66), W->W(87),
+    //         X=0, Y->R(82), Z=0
+    0u8, 0u8, 89u8, 83u8, 65u8, 65u8, 66u8, 87u8, 0u8, 82u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111: `=0, a->t(116), b->v(118), c->g(103), d->h(104), e=0, f=0, g->c(99),
+    //          h->d(100), i=0, j=0, k->m(109), l=0, m->k(107), n->n(110), o=0
+    0u8, 116u8, 118u8, 103u8, 104u8, 0u8, 0u8, 99u8, 100u8, 0u8, 0u8, 109u8, 0u8, 107u8, 110u8, 0u8,
+    // 112..127: p=0, q=0, r->y(121), s->s(115), t->a(97), u->a(97), v->b(98), w->w(119),
+    //           x=0, y->r(114), z=0
+    0u8, 0u8, 121u8, 115u8, 97u8, 97u8, 98u8, 119u8, 0u8, 114u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// True iff `b` is an ASCII decimal digit (`0`..=`9`).
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// True iff `b` is an ASCII alphabetic character (`A-Z` or `a-z`).
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// True iff `b` is an ASCII alphanumeric character.
+@inline
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// True iff `b` is ASCII whitespace (`SP`, `\t`, `\r`, `\n`, `\x0B`, `\x0C`).
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+/// True iff `b` is ASCII printable graphic (`!`..`~`, `33..=126`).
+@inline
+priv fn is_ascii_graphic(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8
+}
+
+/// True iff `b` is ASCII printable (`SP`..`~`, `32..=126`).
+@inline
+priv fn is_ascii_printable(b: u8) -> bool {
+    b >= 32u8 && b <= 126u8
+}
+
+/// Zero-allocation exact byte slice equality.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Zero-allocation prefix check on byte slices.
+priv fn bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if hay[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Find the first index of `needle` in `src` starting at `from`.
+priv fn find_byte_from(src: [u8], needle: u8, from: u64) -> Option<u64> {
+    let mut_i: u64 = from
+    while mut_i < src.len() {
+        if src[mut_i] == needle { return .Some(mut_i) }
+        mut_i += 1u64
+    }
+    .None
+}
+
+/// Trim leading and trailing ASCII whitespace from a byte slice, returning `(start, end)`.
+priv fn trim_ascii_bounds(src: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = src.len()
+    while lo < hi && is_ascii_ws(src[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(src[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+/// Strip a single trailing `\r` (CRLF normalization) from a line slice.
+priv fn strip_trailing_cr(line: [u8]) -> [u8] {
+    if line.len() > 0u64 && line[line.len() - 1u64] == 13u8 {
+        line[0u64..(line.len() - 1u64)]
+    } else {
+        line
+    }
+}
+
+/// Decode a UTF-8 byte slice to an owned `str`, mapping invalid UTF-8 to `BioError.InvalidUtf8`.
+priv fn bytes_to_str(src: [u8], offset: u64) -> str fails { BioError } {
+    try { std.text.from_utf8_slice(src)? } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: offset + at }
+    }
+}
+
+/// Parse an unsigned 64-bit decimal integer from a non-empty ASCII digit slice without signs or whitespace.
+priv fn parse_u64_bytes_strict(src: [u8], line: u64) -> u64 fails { BioError } {
+    if src.len() == 0u64 { fail .InvalidNumber { line } }
+    let acc: u64 = 0u64
+    for i in 0u64..src.len() {
+        let b: u8 = src[i]
+        if !is_ascii_digit(b) { fail .InvalidNumber { line } }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .InvalidNumber { line }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Parse a signed 64-bit decimal integer from an ASCII byte slice (`-?digits`).
+priv fn parse_i64_bytes_strict(src: [u8], line: u64) -> i64 fails { BioError } {
+    if src.len() == 0u64 { fail .InvalidNumber { line } }
+    let s: str = bytes_to_str(src, 0u64)?
+    if s.byte(0u64) == 43u8 {
+        // Disallow leading '+' unless explicitly accepted; SAM/VCF/BED ints use optional '-' only.
+        if s.len() < 2u64 || !is_ascii_digit(s.byte(1u64)) { fail .InvalidNumber { line } }
+    }
+    try { std.text.parse_i64(s)? } catch {
+        std.Malformed { .. } => fail .InvalidNumber { line },
+        std.Overflow { .. } => fail .InvalidNumber { line },
+    }
+}
+
+/// Parse a finite IEEE-754 `f64` from an ASCII byte slice (rejecting NaN/Inf and whitespace).
+priv fn parse_finite_f64_bytes(src: [u8], line: u64) -> f64 fails { BioError } {
+    if src.len() == 0u64 { fail .InvalidNumber { line } }
+    if is_ascii_ws(src[0u64]) || is_ascii_ws(src[src.len() - 1u64]) {
+        fail .InvalidNumber { line }
+    }
+    let v: f64 = try { std.num.parse_f64_bytes(src)? } catch {
+        std.Malformed { .. } => fail .InvalidNumber { line }
+    }
+    if !v.is_finite() { fail .InvalidNumber { line } }
+    v
+}
+
+/// Parse a finite IEEE-754 `f32` from an ASCII byte slice (rejecting NaN/Inf and whitespace).
+priv fn parse_finite_f32_bytes(src: [u8], line: u64) -> f32 fails { BioError } {
+    if src.len() == 0u64 { fail .InvalidNumber { line } }
+    if is_ascii_ws(src[0u64]) || is_ascii_ws(src[src.len() - 1u64]) {
+        fail .InvalidNumber { line }
+    }
+    let v: f32 = try { std.num.parse_f32_bytes(src)? } catch {
+        std.Malformed { .. } => fail .InvalidNumber { line }
+    }
+    if !v.is_finite() { fail .InvalidNumber { line } }
+    v
+}
+
+/// Append a compact shortest round-trip decimal representation of `x` to a `std.bytes.Bytes` buffer.
+priv fn push_f64_compact(mut out: std.bytes.Bytes, x: f64) {
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, x)
+    out.push_str(tmp)
+}
+
+/// Append a compact shortest round-trip decimal representation of `x` (`f32`) to a `std.bytes.Bytes` buffer.
+priv fn push_f32_compact(mut out: std.bytes.Bytes, x: f32) {
+    let tmp: str = ""
+    std.text.push_f32_shortest(mut tmp, x)
+    out.push_str(tmp)
+}
+
+/// Split `src` by single-byte delimiter `delim` into `(start, end)` ranges.
+priv fn split_byte_ranges(src: [u8], delim: u8) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let start: u64 = 0u64
+    for i in 0u64..src.len() {
+        if src[i] == delim {
+            out.push((start, i))
+            start = i + 1u64
+        }
+    }
+    out.push((start, src.len()))
+    out
+}
+
+/// Split `src` into lines as `(start, end, next_pos)` tuples, stripping trailing `\r` from `end`
+/// while advancing `next_pos` past `\n` (or EOF).
+priv fn next_line_span(src: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    if pos >= src.len() { return .None }
+    let i: u64 = pos
+    while i < src.len() && src[i] != 10u8 {
+        i += 1u64
+    }
+    let next_pos: u64 = if i < src.len() { i + 1u64 } else { src.len() }
+    let end: u64 = if i > pos && src[i - 1u64] == 13u8 { i - 1u64 } else { i }
+    .Some((pos, end, next_pos))
+}

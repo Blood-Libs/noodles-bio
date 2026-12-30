@@ -1,0 +1,265 @@
+/// Unit and specification tests for FASTA, `.fai` indexing/slicing, IUPAC/GC/NCBI-Table-1
+/// sequence utilities, FASTQ 4-line parsing/writing, and Phred33/Phred64 quality operations.
+namespace noodles_bio
+
+// --- FASTA Parsing & Writing ---
+
+test "fasta: multi-line records, LF and CRLF, descriptions, blank lines, and wrapping" {
+    let src: str = "\n\n>sq0 Homo sapiens chr1\r\nACGT\r\nTGCA\r\n\r\n>sq1\nNNNN\nNN\n>sq2 empty seq\n"
+    let recs: Vec<FastaRecord> = parse_fasta(src)?
+    assert recs.len() == 3u64
+
+    assert recs[0u64].name == "sq0"
+    assert recs[0u64].description == .Some("Homo sapiens chr1")
+    assert bytes_eq(recs[0u64].sequence.view_of(), "ACGTTGCA")
+
+    assert recs[1u64].name == "sq1"
+    assert recs[1u64].description == .None
+    assert bytes_eq(recs[1u64].sequence.view_of(), "NNNNNN")
+
+    assert recs[2u64].name == "sq2"
+    assert recs[2u64].description == .Some("empty seq")
+    assert recs[2u64].sequence.len() == 0u64
+
+    // Write wrapped at 4 columns and verify exact output + lossless roundtrip
+    let wrapped: str = write_fasta(recs.view_of(), 4u64)
+    assert wrapped == ">sq0 Homo sapiens chr1\nACGT\nTGCA\n>sq1\nNNNN\nNN\n>sq2 empty seq\n"
+    assert parse_fasta(wrapped)? == recs
+
+    // Write unwrapped (line_width = 0)
+    let unwrapped: str = write_fasta(recs.view_of(), 0u64)
+    assert unwrapped == ">sq0 Homo sapiens chr1\nACGTTGCA\n>sq1\nNNNNNN\n>sq2 empty seq\n"
+    assert parse_fasta(unwrapped)? == recs
+}
+
+test "fasta: error handling for missing header and empty name" {
+    let e1: Result<Vec<FastaRecord>, BioError> = try parse_fasta("ACGT\n>sq0\nACGT\n")
+    assert e1 == .Err(.UnexpectedFastaData { line: 1u64 })
+
+    let e2: Result<Vec<FastaRecord>, BioError> = try parse_fasta(">\nACGT\n")
+    assert e2 == .Err(.InvalidFastaHeader { line: 1u64 })
+
+    let e3: Result<Vec<FastaRecord>, BioError> = try parse_fasta(">   leading_space\nACGT\n")
+    assert e3 == .Err(.InvalidFastaHeader { line: 1u64 })
+}
+
+// --- FAI Indexer, Parser, Writer, and 1-based Inclusive Slicing ---
+
+test "fasta fai: upstream noodles indexer fixture + parse/write roundtrip + direct slicing" {
+    // Ported from noodles-fasta/src/io/indexer.rs
+    let src: str = ">sq0\nACGT\n>sq1\nNNNN\nNNNN\nNN\n"
+    let idx: Vec<FaiRecord> = index_fasta(src)?
+    assert idx.len() == 2u64
+    assert idx[0u64] == FaiRecord { name: "sq0", length: 4u64, offset: 5u64, line_bases: 4u64, line_width: 5u64 }
+    assert idx[1u64] == FaiRecord { name: "sq1", length: 10u64, offset: 15u64, line_bases: 4u64, line_width: 5u64 }
+
+    let fai_txt: str = write_fai(idx.view_of())
+    assert fai_txt == "sq0\t4\t5\t4\t5\nsq1\t10\t15\t4\t5\n"
+    assert parse_fai(fai_txt)? == idx
+
+    // Direct 1-based inclusive slicing across line boundaries (CRLF and LF)
+    let crlf_src: str = ">seqA desc\r\nACGT\r\nTGCA\r\nGG\r\n"
+    let crlf_idx: Vec<FaiRecord> = index_fasta(crlf_src)?
+    assert crlf_idx.len() == 1u64
+    assert crlf_idx[0u64].length == 10u64
+    assert crlf_idx[0u64].offset == 12u64
+    assert crlf_idx[0u64].line_bases == 4u64
+    assert crlf_idx[0u64].line_width == 6u64
+
+    let raw: [u8] = crlf_src
+    let s1: Vec<u8> = slice_fasta_with_fai(raw, crlf_idx[0u64], 1u64, 10u64)?
+    assert bytes_eq(s1.view_of(), "ACGTTGCAGG")
+
+    let s2: Vec<u8> = slice_fasta_with_fai(raw, crlf_idx[0u64], 3u64, 9u64)?
+    assert bytes_eq(s2.view_of(), "GTTGCAG")
+
+    let parsed: Vec<FastaRecord> = parse_fasta(crlf_src)?
+    assert parsed[0u64].slice(3u64, 9u64)? == s2
+
+    // Invalid slice ranges
+    let bad0: Result<Vec<u8>, BioError> = try parsed[0u64].slice(0u64, 3u64)
+    assert bad0.is_err()
+    let bad_rev: Result<Vec<u8>, BioError> = try parsed[0u64].slice(5u64, 4u64)
+    assert bad_rev.is_err()
+    let bad_oob: Result<Vec<u8>, BioError> = try slice_fasta_with_fai(raw, crlf_idx[0u64], 1u64, 11u64)
+    assert bad_oob.is_err()
+}
+
+test "fasta fai: rejects invalid line bases, mixed CRLF/LF widths, and empty sequence" {
+    // Ported from noodles-fasta/src/io/indexer.rs unit tests
+    let r1: Result<Vec<FaiRecord>, BioError> = try index_fasta(">sq0\nACGT\nACG\nACGT\nAC\n")
+    assert r1.is_err()
+
+    let r2: Result<Vec<FaiRecord>, BioError> = try index_fasta(">sq0\nACGT\nACGTN\n")
+    assert r2.is_err()
+
+    let r3: Result<Vec<FaiRecord>, BioError> = try index_fasta(">sq0\nACGT\nACGT\r\nACGT\nAC\n")
+    assert r3.is_err()
+
+    let r4: Result<Vec<FaiRecord>, BioError> = try index_fasta(">sq0\nACGT\nACGT\r\n")
+    assert r4.is_err()
+
+    let r5: Result<Vec<FaiRecord>, BioError> = try index_fasta(">sq0\n")
+    assert r5.is_err()
+}
+
+// --- Sequence Primitives (IUPAC, Reverse Complement, GC, NCBI Table 1 Translation) ---
+
+test "fasta seq: IUPAC validation, case-preserving complement and reverse complement" {
+    let all_dna_upper: [u8] = "ACGTRYSWKMBDHVN"
+    let all_dna_lower: [u8] = "acgtryswkmbdhvn"
+    assert is_valid_dna_iupac(all_dna_upper)
+    assert is_valid_dna_iupac(all_dna_lower)
+    assert !is_valid_dna_iupac("ACGU")
+    assert !is_valid_dna_iupac("ACGX")
+    assert is_valid_rna_iupac("ACGURYSWKMBDHVNacguryswkmbdhvn")
+    assert !is_valid_rna_iupac("ACGT")
+
+    // Exact IUPAC complement table (upper and lower, matching noodles-fasta complement.rs)
+    let comp_u: Vec<u8> = complement("ACGTUWSMKRYBDHVN")?
+    assert bytes_eq(comp_u.view_of(), "TGCAAWSKMYRVHDBN")
+
+    let comp_l: Vec<u8> = complement("acgtuwsmkrybdhvn")?
+    assert bytes_eq(comp_l.view_of(), "tgcaawskmyrvhdbn")
+
+    // Case-preserving reverse complement: AcGtRySwKmBdHvN -> reverse NvHdBmKwSyRtGcA -> comp NbDhVkMwSrYaCgT
+    let rc: Vec<u8> = reverse_complement("AcGtRySwKmBdHvN")?
+    assert bytes_eq(rc.view_of(), "NbDhVkMwSrYaCgT")
+    assert bytes_eq(revcomp(rc.view_of())?.view_of(), "AcGtRySwKmBdHvN")
+
+    // Invalid base rejected
+    let bad: Result<u8, BioError> = try complement_base(88u8) // 'X'
+    assert bad == .Err(.InvalidIupacBase { byte: 88u8, at: 0u64 })
+}
+
+test "fasta seq: GC content and complete NCBI Standard Genetic Code (Table 1)" {
+    assert gc_content("") == 0.0
+    assert gc_content("AAAAtttt") == 0.0
+    assert gc_content("GGGGcccc") == 1.0
+    assert gc_content("ACGTacgt") == 0.5
+    assert gc_content("GGNN") == 0.5
+
+    // Verify all 64 codons of NCBI Table 1 (both DNA 'T' and RNA 'U', upper and lower)
+    let bases_dna: [u8; 4] = [84u8, 67u8, 65u8, 71u8] // T, C, A, G
+    let bases_rna: [u8; 4] = [117u8, 99u8, 97u8, 103u8] // u, c, a, g
+    let expected: [u8] = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
+    let idx: u64 = 0u64
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            for k in 0u64..4u64 {
+                assert translate_codon(bases_dna[i], bases_dna[j], bases_dna[k]) == expected[idx]
+                assert translate_codon(bases_rna[i], bases_rna[j], bases_rna[k]) == expected[idx]
+                idx += 1u64
+            }
+        }
+    }
+
+    // Ambiguous codon -> 'X'
+    assert translate_codon(78u8, 78u8, 78u8) == 88u8 // NNN -> X
+    assert translate_codon(65u8, 84u8, 78u8) == 88u8 // ATN -> X
+
+    // Full ORF translation (DNA and RNA) with trailing incomplete bases and stop truncation
+    assert translate_dna("ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAGAC") == "MAIVMGR*KGAR*"
+    assert translate_dna_to_stop("AUGGCCAUUGUAAUGGGCCGCUGAAAGGGUGCCCGAUAG") == "MAIVMGR"
+}
+
+// --- FASTQ & Phred Quality ---
+
+test "fastq: upstream noodles 4-line records, repeated '+' header, CRLF, and write roundtrip" {
+    // Ported from noodles-fastq/src/io/reader.rs
+    let src: str = "@noodles:1/1 read1\r\nAGCT\r\n+\r\nabcd\r\n@noodles:2/1\nTCGA\n+noodles:2/1\ndcba\n"
+    let recs: Vec<FastqRecord> = parse_fastq(src)?
+    assert recs.len() == 2u64
+    assert recs[0u64].name == "noodles:1/1"
+    assert recs[0u64].description == .Some("read1")
+    assert bytes_eq(recs[0u64].sequence.view_of(), "AGCT")
+    assert bytes_eq(recs[0u64].quality.view_of(), "abcd")
+
+    assert recs[1u64].name == "noodles:2/1"
+    assert recs[1u64].description == .None
+    assert bytes_eq(recs[1u64].sequence.view_of(), "TCGA")
+    assert bytes_eq(recs[1u64].quality.view_of(), "dcba")
+
+    let wire: str = write_fastq(recs.view_of())
+    assert parse_fastq(wire)? == recs
+}
+
+test "fastq: Phred33/64 conversion, Q20/Q30, error probability, and sliding-window trimming" {
+    // Phred33: '!'=Q0, '+'=Q10, '5'=Q20, '?'=Q30, 'I'=Q40, '~'=Q93
+    assert phred_score(33u8, .Phred33)? == 0u8
+    assert phred_score(43u8, .Phred33)? == 10u8
+    assert phred_score(53u8, .Phred33)? == 20u8
+    assert phred_score(63u8, .Phred33)? == 30u8
+    assert phred_score(73u8, .Phred33)? == 40u8
+    assert phred_score(126u8, .Phred33)? == 93u8
+    assert phred_char(30u8, .Phred33)? == 63u8
+    assert phred_char(40u8, .Phred64)? == 104u8 // 'h'
+
+    // Error probabilities: Q10 -> 0.1, Q20 -> 0.01, Q30 -> 0.001
+    let p10: f64 = phred_error_probability(10u8)
+    let p20: f64 = phred_error_probability(20u8)
+    let p30: f64 = phred_error_probability(30u8)
+    assert p10 > 0.0999 && p10 < 0.1001
+    assert p20 > 0.00999 && p20 < 0.01001
+    assert p30 > 0.000999 && p30 < 0.001001
+
+    // Phred64 -> Phred33 -> Phred64 conversion
+    let q64: [u8] = "@JTh~" // Q0, Q10, Q20, Q40, Q62
+    let q33: Vec<u8> = phred64_to_phred33(q64)?
+    assert bytes_eq(q33.view_of(), "!+5I_")
+    assert bytes_eq(phred33_to_phred64(q33.view_of())?.view_of(), q64)
+
+    // Phred33 Q70 ('g'=103) cannot fit in Phred64 (max Q62)
+    let bad_conv: Result<Vec<u8>, BioError> = try phred33_to_phred64("g")
+    assert bad_conv.is_err()
+
+    // Mean quality, Q20, Q30 ratios on 4-base quality "!5?I" (Q0, Q20, Q30, Q40)
+    let qvec: [u8] = "!5?I"
+    assert mean_quality(qvec, .Phred33)? == 22.5
+    assert q20_ratio(qvec, .Phred33)? == 0.75
+    assert q30_ratio(qvec, .Phred33)? == 0.5
+    let mep: f64 = mean_error_probability(qvec, .Phred33)?
+    assert mep > 0.25 && mep < 0.26 // (1.0 + 0.01 + 0.001 + 0.0001) / 4 = 0.252775
+
+    // Parse Phred64 FASTQ directly
+    let fq64: str = "@r64\nACGT\n+\nhhhh\n"
+    let r64: Vec<FastqRecord> = parse_fastq_with_encoding(fq64, .Phred64)?
+    assert mean_quality(r64[0u64].quality.view_of(), .Phred64)? == 40.0
+
+    // Sliding-window trimming: 2 low-Q leading bases + 6 high-Q (Q40='I') + 4 low-Q trailing ('!'=Q0)
+    let raw_fq: str = "@trim1\nGGACGTACTTTT\n+\n!!IIIIII!!!!\n"
+    let parsed: Vec<FastqRecord> = parse_fastq(raw_fq)?
+    let trimmed: FastqRecord = trim_low_quality(parsed[0u64], .Phred33, 4u64, 20u8)?
+    assert bytes_eq(trimmed.sequence.view_of(), "ACGTAC")
+    assert bytes_eq(trimmed.quality.view_of(), "IIIIII")
+
+    // Window drops in the middle when average falls below threshold:
+    // "IIII" (40) + "!!II" (avg 20) -> wait: "IIII!!!!IIII" with window 4, min_q 25 cuts right before "!!!!"
+    let mid_fq: str = "@trim2\nACGTACGTACGT\n+\nIIII!!!!IIII\n"
+    let parsed_mid: Vec<FastqRecord> = parse_fastq(mid_fq)?
+    let trimmed_mid: FastqRecord = trim_low_quality(parsed_mid[0u64], .Phred33, 4u64, 25u8)?
+    assert bytes_eq(trimmed_mid.sequence.view_of(), "ACGT")
+    assert bytes_eq(trimmed_mid.quality.view_of(), "IIII")
+}
+
+test "fastq: rejects malformed headers, separator, length mismatch, truncation, and out-of-range Phred" {
+    let e_hdr: Result<Vec<FastqRecord>, BioError> = try parse_fastq(">not_fastq\nACGT\n+\nIIII\n")
+    assert e_hdr == .Err(.InvalidFastqHeader { line: 1u64 })
+
+    let e_sep: Result<Vec<FastqRecord>, BioError> = try parse_fastq("@r0\nACGT\n-\nIIII\n")
+    assert e_sep == .Err(.InvalidFastqSeparator { line: 3u64 })
+
+    let e_len: Result<Vec<FastqRecord>, BioError> = try parse_fastq("@r0\nACGT\n+\nIII\n")
+    assert e_len == .Err(.FastqLengthMismatch { line: 4u64, seq_len: 4u64, qual_len: 3u64 })
+
+    let e_trunc: Result<Vec<FastqRecord>, BioError> = try parse_fastq("@r0\nACGT\n+\n")
+    assert e_trunc == .Err(.TruncatedFastqRecord { line: 1u64 })
+
+    let e_phred33: Result<Vec<FastqRecord>, BioError> = try parse_fastq("@r0\nACGT\n+\nII I\n")
+    assert e_phred33 == .Err(.InvalidPhredScore { byte: 32u8, line: 4u64 })
+
+    let e_phred64: Result<Vec<FastqRecord>, BioError> = try parse_fastq_with_encoding("@r0\nACGT\n+\nIIII\n", .Phred64)
+    assert e_phred64.is_ok()
+    let e_phred64_low: Result<Vec<FastqRecord>, BioError> = try parse_fastq_with_encoding("@r0\nACGT\n+\n!!!!\n", .Phred64)
+    assert e_phred64_low == .Err(.InvalidPhredScore { byte: 33u8, line: 4u64 })
+}

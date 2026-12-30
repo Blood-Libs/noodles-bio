@@ -1,0 +1,622 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `is_valid_dna_iupac` and `is_valid_cigar`,
+/// plus `std.Tape` property tests (reverse complement involution, round-trips across all 6 formats)
+/// and trap-free arbitrary raw byte fuzzing across every parser in `noodles_bio`.
+namespace noodles_bio
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_iupac_and_cigar_happy() -> bool {
+    let dna1: bool = is_valid_dna_iupac("ACGTRYSWKMBDHVNacgtryswkmbdhvn")
+    let dna2: bool = is_valid_dna_iupac("")
+    let rna1: bool = is_valid_rna_iupac("ACGURYSWKMBDHVNacguryswkmbdhvn")
+    let phred1: bool = is_valid_phred("!+5?I~", .Phred33)
+    let phred2: bool = is_valid_phred("@JTh~", .Phred64)
+    let cg1: bool = is_valid_cigar("*")
+    let cg2: bool = is_valid_cigar("8M2I4M1D3M")
+    let cg3: bool = is_valid_cigar("2H3S5=1X2I3D4N1P144M")
+    let cg4: bool = is_valid_cigar("4294967295M")
+
+    dna1 && dna2 && rna1 && phred1 && phred2 && cg1 && cg2 && cg3 && cg4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_iupac_and_cigar_error_paths() -> bool {
+    let bad_dna1: bool = !is_valid_dna_iupac("ACGU")
+    let bad_dna2: bool = !is_valid_dna_iupac("ACGT X")
+    let bad_dna3: bool = !is_valid_dna_iupac("ACGT123")
+    let bad_rna1: bool = !is_valid_rna_iupac("ACGT")
+    let bad_phred1: bool = !is_valid_phred(" !", .Phred33)
+    let bad_phred2: bool = !is_valid_phred("!!!", .Phred64)
+    let bad_cg1: bool = !is_valid_cigar("")
+    let bad_cg2: bool = !is_valid_cigar("0M")
+    let bad_cg3: bool = !is_valid_cigar("08M")
+    let bad_cg4: bool = !is_valid_cigar("8Z")
+    let bad_cg5: bool = !is_valid_cigar("10M5")
+    let bad_cg6: bool = !is_valid_cigar("4294967296M")
+    let bad_cg7: bool = !is_valid_cigar("*10M")
+
+    bad_dna1
+        && bad_dna2
+        && bad_dna3
+        && bad_rna1
+        && bad_phred1
+        && bad_phred2
+        && bad_cg1
+        && bad_cg2
+        && bad_cg3
+        && bad_cg4
+        && bad_cg5
+        && bad_cg6
+        && bad_cg7
+}
+
+test "budget: is_valid_dna_iupac, is_valid_cigar, and Phred validators execute with 0 heap allocs" {
+    assert zero_alloc_iupac_and_cigar_happy()
+    assert zero_alloc_iupac_and_cigar_error_paths()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_str_from(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_vec_from(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(alpha[t.pick(alpha.len())])
+    }
+    out
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+// --- Property Tests ---
+
+test "property: IUPAC reverse complement involution revcomp(revcomp(s)) == s + GC invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let iupac_dna: [u8] = "ACGTRYSWKMBDHVNacgtryswkmbdhvn"
+
+    for _ in 0u64..32u64 {
+        let seq: Vec<u8> = draw_vec_from(mut t, iupac_dna, 0u64, 80u64)
+        let view_s: [u8] = seq.view_of()
+        assert is_valid_dna_iupac(view_s)
+
+        let rc1: Vec<u8> = revcomp(view_s)?
+        assert rc1.len() == seq.len()
+        assert is_valid_dna_iupac(rc1.view_of())
+        assert gc_content(rc1.view_of()) == gc_content(view_s)
+
+        let rc2: Vec<u8> = revcomp(rc1.view_of())?
+        assert rc2 == seq
+    }
+}
+
+test "property: FASTA + FAI write/parse/index/slice lossless roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name_alpha: [u8] = "abcXYZ012_.-"
+    let dna_alpha: [u8] = "ACGTNacgtnRYSW"
+
+    for _ in 0u64..16u64 {
+        let n_recs: u64 = 1u64 + t.pick(4u64)
+        let recs: Vec<FastaRecord> = Vec.with_capacity<FastaRecord>(n_recs)
+        for idx in 0u64..n_recs {
+            let name: str = "s${idx}_${draw_str_from(mut t, name_alpha, 1u64, 6u64)}"
+            let desc: Option<str> = if t.pick(2u64) == 0u64 {
+                .None
+            } else {
+                .Some("d_${draw_str_from(mut t, name_alpha, 1u64, 10u64)}")
+            }
+            let seq: Vec<u8> = draw_vec_from(mut t, dna_alpha, 1u64, 60u64)
+            recs.push(FastaRecord { name, description: desc, sequence: seq })
+        }
+
+        let wrap_choices: [u64; 4] = [0u64, 7u64, 20u64, 60u64]
+        let width: u64 = wrap_choices[t.pick(4u64)]
+        let wire: str = write_fasta(recs.view_of(), width)
+        assert parse_fasta(wire)? == recs
+
+        // FAI index roundtrip + random 1-based inclusive slice parity
+        let fai: Vec<FaiRecord> = index_fasta(wire)?
+        assert fai.len() == recs.len()
+        assert parse_fai(write_fai(fai.view_of()))? == fai
+
+        let raw_wire: [u8] = wire
+        for i in 0u64..recs.len() {
+            let slen: u64 = recs[i].sequence.len()
+            let s1: u64 = 1u64 + t.pick(slen)
+            let s2: u64 = s1 + t.pick(slen - s1 + 1u64)
+            let direct: Vec<u8> = slice_fasta_with_fai(raw_wire, fai[i], s1, s2)?
+            let mem: Vec<u8> = recs[i].slice(s1, s2)?
+            assert direct == mem
+        }
+    }
+}
+
+test "property: FASTQ write/parse roundtrip + Phred64<->Phred33 bijection + trim invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name_alpha: [u8] = "abc012:_-"
+    let seq_alpha: [u8] = "ACGTN"
+
+    for _ in 0u64..16u64 {
+        let n_recs: u64 = 1u64 + t.pick(4u64)
+        let recs: Vec<FastqRecord> = Vec.with_capacity<FastqRecord>(n_recs)
+        for idx in 0u64..n_recs {
+            let slen: u64 = 1u64 + t.pick(40u64)
+            let seq: Vec<u8> = Vec.with_capacity<u8>(slen)
+            let qual: Vec<u8> = Vec.with_capacity<u8>(slen)
+            for _ in 0u64..slen {
+                seq.push(seq_alpha[t.pick(5u64)])
+                qual.push((33u64 + t.pick(63u64)).to_u8()) // Q0..Q62 so Phred33<->Phred64 also roundtrips
+            }
+            let desc: Option<str> = if t.pick(2u64) == 0u64 { .None } else { .Some("lane=${idx}") }
+            recs.push(FastqRecord {
+                name: "r${idx}_${draw_str_from(mut t, name_alpha, 1u64, 5u64)}",
+                description: desc,
+                sequence: seq,
+                quality: qual,
+            })
+        }
+
+        let wire: str = write_fastq(recs.view_of())
+        assert parse_fastq(wire)? == recs
+
+        for r in recs {
+            let q64: Vec<u8> = phred33_to_phred64(r.quality.view_of())?
+            assert phred64_to_phred33(q64.view_of())? == r.quality
+            let trimmed: FastqRecord = trim_low_quality(r, .Phred33, 4u64, 20u8)?
+            assert trimmed.sequence.len() == trimmed.quality.len()
+            assert trimmed.sequence.len() <= r.sequence.len()
+        }
+    }
+}
+
+test "property: VCF 4.3 document & GT genotype lossless roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base_alpha: [u8] = "ACGT"
+    let desc_alpha: [u8] = "abc 012\"\\,="
+
+    for _ in 0u64..16u64 {
+        let hdr: VcfHeader = VcfHeader {
+            file_format: "VCFv4.3",
+            infos: [
+                VcfInfoMeta {
+                    id: "DP",
+                    number: .Fixed(1u32),
+                    value_type: .Integer,
+                    description: draw_str_from(mut t, desc_alpha, 1u64, 14u64),
+                    extra: [],
+                },
+                VcfInfoMeta {
+                    id: "AF",
+                    number: .Allele,
+                    value_type: .Float,
+                    description: "Allele freq",
+                    extra: [],
+                },
+                VcfInfoMeta {
+                    id: "DB",
+                    number: .Fixed(0u32),
+                    value_type: .Flag,
+                    description: "dbSNP flag",
+                    extra: [],
+                },
+            ],
+            formats: [
+                VcfFormatMeta {
+                    id: "GT",
+                    number: .Fixed(1u32),
+                    value_type: .String,
+                    description: "Genotype",
+                    extra: [],
+                },
+                VcfFormatMeta {
+                    id: "DP",
+                    number: .Fixed(1u32),
+                    value_type: .Integer,
+                    description: "Sample depth",
+                    extra: [],
+                },
+            ],
+            filters: [
+                VcfFilterMeta { id: "q10", description: "Qual < 10", extra: [] },
+            ],
+            contigs: [
+                VcfContigMeta { id: "chr1", length: .Some(100000u64), extra: [] },
+            ],
+            alts: [
+                VcfAltMeta { id: "DEL", description: "Deletion", extra: [] },
+            ],
+            other_meta: [("source", "noodles_bio_prop")],
+            sample_names: ["S1", "S2"],
+        }
+
+        let n_recs: u64 = 1u64 + t.pick(4u64)
+        let recs: Vec<VcfRecord> = Vec.with_capacity<VcfRecord>(n_recs)
+        for idx in 0u64..n_recs {
+            let ref_b: str = draw_str_from(mut t, base_alpha, 1u64, 4u64)
+            let alt_b: str = if t.pick(4u64) == 0u64 {
+                "<DEL>"
+            } else {
+                draw_str_from(mut t, base_alpha, 1u64, 4u64)
+            }
+            let qual: Option<f64> = if t.pick(2u64) == 0u64 {
+                .None
+            } else {
+                .Some((t.pick(500u64)).to_f64() + 0.5)
+            }
+            let info: Vec<VcfInfoEntry> = [
+                VcfInfoEntry { key: "DP", value: .Int((1u64 + t.pick(200u64)).to_i64()) },
+                VcfInfoEntry { key: "AF", value: .Floats([.Some(0.25)]) },
+            ]
+            if t.pick(2u64) == 1u64 {
+                info.push(VcfInfoEntry { key: "DB", value: .Flag })
+            }
+
+            // Build random diploid GT for both samples and verify GT roundtrip
+            let s_vec: Vec<VcfSample> = Vec.with_capacity<VcfSample>(2u64)
+            for _ in 0u64..2u64 {
+                let a0: Option<u32> = if t.pick(4u64) == 0u64 { .None } else { .Some(t.pick(3u64).to_u32()) }
+                let a1: Option<u32> = if t.pick(4u64) == 0u64 { .None } else { .Some(t.pick(3u64).to_u32()) }
+                let ph: bool = t.pick(2u64) == 1u64
+                let gt: VcfGenotype = VcfGenotype {
+                    alleles: [VcfAllele { index: a0, phased: false }, VcfAllele { index: a1, phased: ph }],
+                }
+                let gt_str: str = gt.format()
+                assert parse_vcf_genotype(gt_str)? == gt
+                s_vec.push(VcfSample { values: [gt_str, "${1u64 + t.pick(99u64)}"] })
+            }
+
+            recs.push(VcfRecord {
+                chrom: "chr1",
+                pos: 1u64 + idx * 100u64 + t.pick(50u64),
+                ids: if t.pick(2u64) == 0u64 { [] } else { ["rs${idx}"] },
+                ref_bases: ref_b,
+                alt_bases: [alt_b],
+                qual,
+                filters: if t.pick(2u64) == 0u64 { ["PASS"] } else { ["q10"] },
+                info,
+                format: ["GT", "DP"],
+                samples: s_vec,
+            })
+        }
+
+        let doc: VcfDocument = VcfDocument { header: hdr, records: recs }
+        let wire: str = write_vcf(doc)
+        assert parse_vcf(wire)? == doc
+    }
+}
+
+test "property: GFF3 lossless roundtrip including percent-encoded reserved chars and ##FASTA" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let val_alpha: [u8] = "abc012 ;=&,%\t"
+    let dna_alpha: [u8] = "ACGT"
+
+    for _ in 0u64..16u64 {
+        let recs: Vec<GffRecord> = Vec.new<GffRecord>()
+        let n_recs: u64 = 1u64 + t.pick(4u64)
+        for idx in 0u64..n_recs {
+            let start: u64 = 1u64 + t.pick(500u64)
+            let end: u64 = start + t.pick(200u64)
+            let strand: GffStrand = match t.pick(4u64) {
+                0u64 => .Forward,
+                1u64 => .Reverse,
+                2u64 => .None,
+                _ => .Unknown,
+            }
+            let phase: Option<GffPhase> = match t.pick(4u64) {
+                0u64 => .None,
+                1u64 => .Some(.Zero),
+                2u64 => .Some(.One),
+                _ => .Some(.Two),
+            }
+            let score: Option<f64> = if t.pick(2u64) == 0u64 {
+                .None
+            } else {
+                .Some(t.pick(1000u64).to_f64() + 0.25)
+            }
+            let attrs: Vec<GffAttribute> = [
+                GffAttribute { key: "ID", values: ["f${idx}"] },
+                GffAttribute {
+                    key: "Note",
+                    values: [
+                        draw_str_from(mut t, val_alpha, 1u64, 10u64),
+                        draw_str_from(mut t, val_alpha, 1u64, 10u64),
+                    ],
+                },
+            ]
+            recs.push(GffRecord {
+                seqid: "ctg1",
+                source: "noodles",
+                feature_type: "exon",
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes: attrs,
+            })
+        }
+
+        let has_fa: bool = t.pick(2u64) == 1u64
+        let dirs: Vec<GffDirective> = [
+            .GffVersion("3"),
+            .SequenceRegion(GffSequenceRegion { seqid: "ctg1", start: 1u64, end: 10000u64 }),
+        ]
+        let fa: Vec<FastaRecord> = Vec.new<FastaRecord>()
+        if has_fa {
+            dirs.push(.Fasta)
+            fa.push(FastaRecord {
+                name: "ctg1",
+                description: .None,
+                sequence: draw_vec_from(mut t, dna_alpha, 4u64, 30u64),
+            })
+        }
+        let doc: GffDocument = GffDocument { directives: dirs, records: recs, fasta_records: fa }
+        let wire: str = write_gff(doc)
+        assert parse_gff(wire)? == doc
+    }
+}
+
+test "property: BED3/4/6/12 lossless roundtrip with valid multi-block geometry" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name_alpha: [u8] = "abc012_-"
+
+    for _ in 0u64..20u64 {
+        let recs: Vec<BedRecord> = Vec.new<BedRecord>()
+        let mode: u64 = t.pick(4u64)
+        let start: u64 = t.pick(10000u64)
+
+        if mode == 0u64 {
+            // BED3
+            let end: u64 = start + t.pick(500u64)
+            recs.push(BedRecord {
+                chrom: "chr1",
+                start,
+                end,
+                name: .None,
+                score: .None,
+                strand: .None,
+                thick_start: .None,
+                thick_end: .None,
+                item_rgb: .None,
+                block_count: .None,
+                block_sizes: [],
+                block_starts: [],
+            })
+        } else if mode == 1u64 {
+            // BED4
+            let end: u64 = start + 1u64 + t.pick(500u64)
+            recs.push(BedRecord {
+                chrom: "chr2",
+                start,
+                end,
+                name: .Some("f_${draw_str_from(mut t, name_alpha, 1u64, 6u64)}"),
+                score: .None,
+                strand: .None,
+                thick_start: .None,
+                thick_end: .None,
+                item_rgb: .None,
+                block_count: .None,
+                block_sizes: [],
+                block_starts: [],
+            })
+        } else if mode == 2u64 {
+            // BED6
+            let end: u64 = start + 1u64 + t.pick(500u64)
+            let strand: BedStrand = match t.pick(3u64) {
+                0u64 => .Forward,
+                1u64 => .Reverse,
+                _ => .Unknown,
+            }
+            recs.push(BedRecord {
+                chrom: "chrX",
+                start,
+                end,
+                name: .Some("g_${draw_str_from(mut t, name_alpha, 1u64, 6u64)}"),
+                score: .Some(t.pick(1001u64).to_u16()),
+                strand: .Some(strand),
+                thick_start: .None,
+                thick_end: .None,
+                item_rgb: .None,
+                block_count: .None,
+                block_sizes: [],
+                block_starts: [],
+            })
+        } else {
+            // BED12 with 1..=4 valid non-overlapping exon blocks spanning [start, end)
+            let bc: u64 = 1u64 + t.pick(4u64)
+            let sizes: Vec<u64> = Vec.with_capacity<u64>(bc)
+            let starts: Vec<u64> = Vec.with_capacity<u64>(bc)
+            let cur: u64 = 0u64
+            for b in 0u64..bc {
+                if b > 0u64 {
+                    cur += t.pick(40u64) // intron gap >= 0
+                }
+                starts.push(cur)
+                let sz: u64 = 1u64 + t.pick(80u64)
+                sizes.push(sz)
+                cur += sz
+            }
+            let end: u64 = start + cur
+            let ts: u64 = start + t.pick(cur + 1u64)
+            let te: u64 = ts + t.pick(end - ts + 1u64)
+            let rgb: BedRgb = BedRgb {
+                r: t.pick(256u64).to_u8(),
+                g: t.pick(256u64).to_u8(),
+                b: t.pick(256u64).to_u8(),
+            }
+            recs.push(BedRecord {
+                chrom: "chr7",
+                start,
+                end,
+                name: .Some("tx_${draw_str_from(mut t, name_alpha, 1u64, 5u64)}"),
+                score: .Some(t.pick(1001u64).to_u16()),
+                strand: .Some(if t.pick(2u64) == 0u64 { .Forward } else { .Reverse }),
+                thick_start: .Some(ts),
+                thick_end: .Some(te),
+                item_rgb: .Some(rgb),
+                block_count: .Some(bc.to_u32()),
+                block_sizes: sizes,
+                block_starts: starts,
+            })
+        }
+
+        let wire: str = write_bed(recs.view_of())
+        assert parse_bed(wire)? == recs
+    }
+}
+
+test "property: SAM 1.6 + CIGAR lossless roundtrip across headers, flags, and tags" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base_alpha: [u8] = "ACGT"
+    let ops_tbl: [CigarOpKind; 9] = [
+        .Match, .Insertion, .Deletion, .Skip, .SoftClip, .HardClip, .Pad, .SequenceMatch, .SequenceMismatch,
+    ]
+    let hex_alpha: [u8] = "0123456789ABCDEF"
+
+    for _ in 0u64..16u64 {
+        let n_ops: u64 = 1u64 + t.pick(5u64)
+        let ops: Vec<CigarOp> = Vec.with_capacity<CigarOp>(n_ops)
+        for _ in 0u64..n_ops {
+            let k: CigarOpKind = ops_tbl[t.pick(9u64)]
+            let l: u32 = (1u64 + t.pick(12u64)).to_u32()
+            ops.push(CigarOp { len: l, kind: k })
+        }
+        let cg: Cigar = Cigar { ops }
+        let cg_str: str = format_cigar(cg)
+        assert is_valid_cigar(cg_str)
+        assert parse_cigar(cg_str)? == cg
+
+        let qlen: u64 = cg.alignment_query_len()
+        let seq: str = if qlen == 0u64 { "*" } else { draw_str_from(mut t, base_alpha, qlen, 0u64) }
+        let qual: str = if qlen == 0u64 {
+            "*"
+        } else {
+            let qb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+            for _ in 0u64..qlen {
+                qb.push_byte((33u64 + t.pick(42u64)).to_u8())
+            }
+            qb.to_str() ?? "*"
+        }
+
+        let hex_pairs: u64 = t.pick(5u64)
+        let hex_s: str = draw_str_from(mut t, hex_alpha, hex_pairs * 2u64, 0u64)
+
+        let rec: SamRecord = SamRecord {
+            qname: "read_${t.pick(9999u64)}",
+            flag: t.pick(4096u64).to_u16(),
+            rname: "chr1",
+            pos: 1u64 + t.pick(100000u64),
+            mapq: t.pick(256u64).to_u8(),
+            cigar: cg,
+            rnext: "=",
+            pnext: 1u64 + t.pick(100000u64),
+            tlen: t.pick(2000u64).to_i64() - 1000i64,
+            seq,
+            qual,
+            tags: [
+                SamTag { tag: "NM", value: .Int(t.pick(50u64).to_i64() - 10i64) },
+                SamTag { tag: "XS", value: .Char(if t.pick(2u64) == 0u64 { 43u8 } else { 45u8 }) },
+                SamTag { tag: "AS", value: .Float((t.pick(100u64).to_f64() + 0.5).to_f32()) },
+                SamTag { tag: "RG", value: .String("rg_${t.pick(99u64)}") },
+                SamTag { tag: "HX", value: .Hex(hex_s) },
+                SamTag { tag: "BA", value: .Array(.Int16([-5i16, 0i16, 42i16])) },
+            ],
+        }
+
+        let doc: SamDocument = SamDocument {
+            header: SamHeader {
+                lines: [
+                    .Header { fields: [("VN", "1.6"), ("SO", "coordinate")] },
+                    .ReferenceSequence { fields: [("SN", "chr1"), ("LN", "248956422")] },
+                    .Comment("prop test"),
+                ],
+            },
+            records: [rec],
+        }
+
+        let wire: str = write_sam(doc)
+        assert parse_sam(wire)? == doc
+    }
+}
+
+// --- Arbitrary Raw Bytes Fuzz Test (No Traps on Any Parser) ---
+
+test "fuzz: arbitrary raw bytes never trap on any noodles_bio parser and is_valid_cigar matches parse_cigar" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let prefixes: [str; 8] = [
+        "",
+        ">sq0\n",
+        "@r0\n",
+        "##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        "##gff-version 3\n",
+        "chr1\t",
+        "@HD\tVN:1.6\n",
+        "10M",
+    ]
+
+    for _ in 0u64..32u64 {
+        let pfx: str = prefixes[t.pick(8u64)]
+        let tail: Vec<u8> = draw_raw_bytes(mut t, 64u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx.len() + tail.len())
+        buf.push_str(pfx)
+        buf.push_bytes(tail.view_of())
+        let s: [u8] = buf.view_of()
+
+        let r_fa: Result<Vec<FastaRecord>, BioError> = try parse_fasta_bytes(s)
+        assert r_fa.is_ok() || r_fa.is_err()
+
+        let r_fai_idx: Result<Vec<FaiRecord>, BioError> = try index_fasta_bytes(s)
+        assert r_fai_idx.is_ok() || r_fai_idx.is_err()
+
+        let r_fai: Result<Vec<FaiRecord>, BioError> = try parse_fai_bytes(s)
+        assert r_fai.is_ok() || r_fai.is_err()
+
+        let r_fq33: Result<Vec<FastqRecord>, BioError> = try parse_fastq_bytes(s)
+        assert r_fq33.is_ok() || r_fq33.is_err()
+
+        let r_fq64: Result<Vec<FastqRecord>, BioError> = try parse_fastq_with_encoding(s, .Phred64)
+        assert r_fq64.is_ok() || r_fq64.is_err()
+
+        let r_vcf: Result<VcfDocument, BioError> = try parse_vcf_bytes(s)
+        assert r_vcf.is_ok() || r_vcf.is_err()
+
+        let r_gff: Result<GffDocument, BioError> = try parse_gff_bytes(s)
+        assert r_gff.is_ok() || r_gff.is_err()
+
+        let r_bed: Result<Vec<BedRecord>, BioError> = try parse_bed_bytes(s)
+        assert r_bed.is_ok() || r_bed.is_err()
+
+        let r_sam: Result<SamDocument, BioError> = try parse_sam_bytes(s)
+        assert r_sam.is_ok() || r_sam.is_err()
+
+        // Exact parity between zero-alloc is_valid_cigar and parse_cigar_bytes!
+        let r_cigar: Result<Cigar, BioError> = try parse_cigar_bytes(s)
+        assert is_valid_cigar(s) == r_cigar.is_ok()
+
+        // Also test raw tail directly on CIGAR and DNA/RNA/Phred validators
+        let ts: [u8] = tail.view_of()
+        let r_cigar_tail: Result<Cigar, BioError> = try parse_cigar_bytes(ts)
+        assert is_valid_cigar(ts) == r_cigar_tail.is_ok()
+        let _ = is_valid_dna_iupac(ts)
+        let _ = is_valid_rna_iupac(ts)
+        let _ = is_valid_phred(ts, .Phred33)
+        let _ = gc_content(ts)
+        let _ = translate_dna(ts)
+    }
+}

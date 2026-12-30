@@ -1,0 +1,514 @@
+/// GFF3 (Generic Feature Format Version 3) parser and writer with directive handling
+/// (`##gff-version`, `##sequence-region`, `###`, `##FASTA` with embedded FASTA capture),
+/// 9-column validation, RFC 3986 percent-encoding/decoding, and multi-value attributes.
+namespace noodles_bio
+
+/// Feature strand in GFF3 column 7 (`+`, `-`, `.`, or `?`).
+@derive(Copy, Eq, Show)
+pub enum GffStrand {
+    /// Positive / forward strand (`+`).
+    Forward,
+    /// Negative / reverse strand (`-`).
+    Reverse,
+    /// Feature is not stranded (`.`).
+    None,
+    /// Strand is relevant but unknown (`?`).
+    Unknown,
+}
+
+/// CDS reading-frame phase in GFF3 column 8 (`0`, `1`, or `2`).
+@derive(Copy, Eq, Show)
+pub enum GffPhase {
+    Zero,
+    One,
+    Two,
+}
+
+/// Parsed `##sequence-region seqid start end` directive payload.
+@derive(Eq, Show)
+pub struct GffSequenceRegion {
+    pub seqid: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A GFF3 directive line (`##...` or `###`).
+@derive(Eq, Show)
+pub enum GffDirective {
+    /// `##gff-version <version>`
+    GffVersion(str),
+    /// `##sequence-region <seqid> <start> <end>`
+    SequenceRegion(GffSequenceRegion),
+    /// `###` — all forward references to feature IDs seen so far have been resolved.
+    ForwardRefsResolved,
+    /// `##FASTA` — marks transition to embedded FASTA sequences.
+    Fasta,
+    /// Any other `##<key> [value]` directive.
+    Other { pub key: str, pub value: str },
+}
+
+/// A single GFF3 column-9 attribute (`Tag=v1,v2,...`) with percent-decoded tag and values.
+@derive(Eq, Show)
+pub struct GffAttribute {
+    pub key: str,
+    pub values: Vec<str>,
+}
+
+/// A single 9-column GFF3 genomic feature record (1-based inclusive `[start, end]`).
+@derive(Eq, Show)
+pub struct GffRecord {
+    pub seqid: str,
+    pub source: str,
+    pub feature_type: str,
+    pub start: u64,
+    pub end: u64,
+    pub score: Option<f64>,
+    pub strand: GffStrand,
+    pub phase: Option<GffPhase>,
+    pub attributes: Vec<GffAttribute>,
+}
+
+/// A complete parsed GFF3 document including directives, feature records, and optional embedded FASTA sequences.
+@derive(Eq, Show)
+pub struct GffDocument {
+    pub directives: Vec<GffDirective>,
+    pub records: Vec<GffRecord>,
+    pub fasta_records: Vec<FastaRecord>,
+}
+
+/// Return the 1-based inclusive feature length (`end - start + 1`).
+pub fn GffRecord.len(r: GffRecord) -> u64 {
+    if r.end >= r.start { r.end - r.start + 1u64 } else { 0u64 }
+}
+
+/// Look up an attribute's values by exact `key` name.
+pub fn GffRecord.get_attribute(r: GffRecord, key: str) -> Option<Vec<str>> {
+    for attr in r.attributes {
+        if attr.key == key {
+            return .Some(attr.values.clone())
+        }
+    }
+    .None
+}
+
+/// Return the first `ID` attribute value, if present.
+pub fn GffRecord.id(r: GffRecord) -> Option<str> {
+    for attr in r.attributes {
+        if attr.key == "ID" && attr.values.len() > 0u64 {
+            return .Some(attr.values[0u64].clone())
+        }
+    }
+    .None
+}
+
+/// Return all `Parent` attribute values (empty if no `Parent` attribute).
+pub fn GffRecord.parents(r: GffRecord) -> Vec<str> {
+    for attr in r.attributes {
+        if attr.key == "Parent" {
+            return attr.values.clone()
+        }
+    }
+    Vec.new<str>()
+}
+
+/// RFC 3986 percent-decode a GFF3 byte slice into a UTF-8 `str`.
+priv fn gff_percent_decode_bytes(src: [u8], line_no: u64) -> str fails { BioError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b: u8 = src[i]
+        if b == 37u8 {
+            if i + 2u64 >= src.len() {
+                fail .InvalidPercentEncoding { line: line_no }
+            }
+            let hi: u8 = HEX_DECODE[src[i + 1u64].to_u64()]
+            let lo: u8 = HEX_DECODE[src[i + 2u64].to_u64()]
+            if hi == HEX_INVALID || lo == HEX_INVALID {
+                fail .InvalidPercentEncoding { line: line_no }
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at }
+    }
+}
+
+/// RFC 3986 percent-decode a GFF3 field or attribute string.
+pub fn gff_percent_decode(s: str) -> str fails { BioError } {
+    let raw: [u8] = s
+    gff_percent_decode_bytes(raw, 1u64)?
+}
+
+/// Append `s` percent-encoded according to GFF3 attribute rules (`controls`, `%`, `;`, `=`, `&`, `,`) into `out`.
+priv fn push_gff_percent_encoded(mut out: std.bytes.Bytes, s: str, escape_attr_reserved: bool) {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        let must_escape: bool = b <= 31u8 || b == 127u8 || b == 37u8
+            || (escape_attr_reserved && (b == 59u8 || b == 61u8 || b == 38u8 || b == 44u8))
+        if must_escape {
+            out.push_byte(37u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// RFC 3986 percent-encode a GFF3 column-9 attribute tag or value (escaping controls, `%`, `;`, `=`, `&`, `,`).
+pub fn gff_percent_encode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    push_gff_percent_encoded(mut out, s, true)
+    out.to_str() ?? ""
+}
+
+/// Parse a GFF3 directive line starting with `##`.
+priv fn parse_gff_directive(line: [u8], line_no: u64, byte_offset: u64) -> GffDirective fails { BioError } {
+    if bytes_eq(line, "###") {
+        return .ForwardRefsResolved
+    }
+    if bytes_eq(line, "##FASTA") {
+        return .Fasta
+    }
+    if line.len() < 3u64 || line[0u64] != 35u8 || line[1u64] != 35u8 {
+        fail .InvalidGffDirective { line: line_no }
+    }
+    let body: [u8] = line[2u64..line.len()]
+    let key_end: u64 = 0u64
+    while key_end < body.len() && !is_ascii_ws(body[key_end]) {
+        key_end += 1u64
+    }
+    if key_end == 0u64 {
+        fail .InvalidGffDirective { line: line_no }
+    }
+    let key_bytes: [u8] = body[0u64..key_end]
+    let rest: [u8] = body[key_end..body.len()]
+    let (vlo, vhi): (u64, u64) = trim_ascii_bounds(rest)
+    let val_bytes: [u8] = rest[vlo..vhi]
+
+    if bytes_eq(key_bytes, "gff-version") {
+        if val_bytes.len() == 0u64 { fail .InvalidGffDirective { line: line_no } }
+        let ver: str = bytes_to_str(val_bytes, byte_offset + 2u64 + key_end + vlo)?
+        return .GffVersion(ver)
+    }
+
+    if bytes_eq(key_bytes, "sequence-region") {
+        // Three whitespace-separated tokens: seqid start end
+        let parts: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        let p: u64 = 0u64
+        while p < val_bytes.len() {
+            while p < val_bytes.len() && is_ascii_ws(val_bytes[p]) { p += 1u64 }
+            if p >= val_bytes.len() { break }
+            let st: u64 = p
+            while p < val_bytes.len() && !is_ascii_ws(val_bytes[p]) { p += 1u64 }
+            parts.push((st, p))
+        }
+        if parts.len() != 3u64 {
+            fail .InvalidGffDirective { line: line_no }
+        }
+        let (s0, s1): (u64, u64) = parts[0u64]
+        let (a0, a1): (u64, u64) = parts[1u64]
+        let (b0, b1): (u64, u64) = parts[2u64]
+        let seqid: str = bytes_to_str(val_bytes[s0..s1], byte_offset + 2u64 + key_end + vlo + s0)?
+        let start: u64 = parse_u64_bytes_strict(val_bytes[a0..a1], line_no)?
+        let end: u64 = parse_u64_bytes_strict(val_bytes[b0..b1], line_no)?
+        if start == 0u64 || start > end {
+            fail .InvalidGffDirective { line: line_no }
+        }
+        return .SequenceRegion(GffSequenceRegion { seqid, start, end })
+    }
+
+    let key: str = bytes_to_str(key_bytes, byte_offset + 2u64)?
+    let value: str = bytes_to_str(val_bytes, byte_offset + 2u64 + key_end + vlo)?
+    .Other { key, value }
+}
+
+/// Parse GFF3 column 7 strand (`+`, `-`, `.`, `?`).
+priv fn parse_gff_strand(field: [u8], line_no: u64) -> GffStrand fails { BioError } {
+    if field.len() != 1u64 { fail .InvalidGffRecord { line: line_no } }
+    match field[0u64] {
+        43u8 => .Forward,
+        45u8 => .Reverse,
+        46u8 => .None,
+        63u8 => .Unknown,
+        _ => fail .InvalidGffRecord { line: line_no },
+    }
+}
+
+/// Parse GFF3 column 8 phase (`0`, `1`, `2`, `.`).
+priv fn parse_gff_phase(field: [u8], line_no: u64) -> Option<GffPhase> fails { BioError } {
+    if field.len() != 1u64 { fail .InvalidGffRecord { line: line_no } }
+    match field[0u64] {
+        46u8 => .None,
+        48u8 => .Some(.Zero),
+        49u8 => .Some(.One),
+        50u8 => .Some(.Two),
+        _ => fail .InvalidGffRecord { line: line_no },
+    }
+}
+
+/// Parse GFF3 column 9 attributes (`Key=v1,v2;Key2=v3`, or `.` for empty).
+priv fn parse_gff_attributes(field: [u8], line_no: u64) -> Vec<GffAttribute> fails { BioError } {
+    let attrs: Vec<GffAttribute> = Vec.new<GffAttribute>()
+    if field.len() == 0u64 || bytes_eq(field, ".") {
+        return attrs
+    }
+    let entries: Vec<(u64, u64)> = split_byte_ranges(field, 59u8)
+    for idx in 0u64..entries.len() {
+        let (a, b): (u64, u64) = entries[idx]
+        let entry: [u8] = field[a..b]
+        // Tolerate trailing semicolon after last attribute.
+        if entry.len() == 0u64 {
+            if idx + 1u64 == entries.len() { continue }
+            fail .InvalidGffRecord { line: line_no }
+        }
+        let .Some(eq_pos) = find_byte_from(entry, 61u8, 0u64) else {
+            fail .InvalidGffRecord { line: line_no }
+        }
+        if eq_pos == 0u64 {
+            fail .InvalidGffRecord { line: line_no }
+        }
+        let key: str = gff_percent_decode_bytes(entry[0u64..eq_pos], line_no)?
+        let val_raw: [u8] = entry[(eq_pos + 1u64)..entry.len()]
+        let val_ranges: Vec<(u64, u64)> = split_byte_ranges(val_raw, 44u8)
+        let values: Vec<str> = Vec.with_capacity<str>(val_ranges.len())
+        for vr in val_ranges {
+            let (va, vb): (u64, u64) = vr
+            values.push(gff_percent_decode_bytes(val_raw[va..vb], line_no)?)
+        }
+        attrs.push(GffAttribute { key, values })
+    }
+    attrs
+}
+
+/// Parse a single 9-column tab-separated GFF3 feature line.
+priv fn parse_gff_record_bytes(line: [u8], line_no: u64) -> GffRecord fails { BioError } {
+    let cols: Vec<(u64, u64)> = split_byte_ranges(line, 9u8)
+    if cols.len() != 9u64 {
+        fail .InvalidGffRecord { line: line_no }
+    }
+
+    let (c0a, c0b): (u64, u64) = cols[0u64]
+    let (c1a, c1b): (u64, u64) = cols[1u64]
+    let (c2a, c2b): (u64, u64) = cols[2u64]
+    let (c3a, c3b): (u64, u64) = cols[3u64]
+    let (c4a, c4b): (u64, u64) = cols[4u64]
+    let (c5a, c5b): (u64, u64) = cols[5u64]
+    let (c6a, c6b): (u64, u64) = cols[6u64]
+    let (c7a, c7b): (u64, u64) = cols[7u64]
+    let (c8a, c8b): (u64, u64) = cols[8u64]
+
+    if c0a == c0b || c1a == c1b || c2a == c2b {
+        fail .InvalidGffRecord { line: line_no }
+    }
+
+    let seqid: str = gff_percent_decode_bytes(line[c0a..c0b], line_no)?
+    let source: str = gff_percent_decode_bytes(line[c1a..c1b], line_no)?
+    let feature_type: str = gff_percent_decode_bytes(line[c2a..c2b], line_no)?
+    let start: u64 = parse_u64_bytes_strict(line[c3a..c3b], line_no)?
+    let end: u64 = parse_u64_bytes_strict(line[c4a..c4b], line_no)?
+    if start == 0u64 || start > end {
+        fail .InvalidGffRecord { line: line_no }
+    }
+
+    let score_slice: [u8] = line[c5a..c5b]
+    let score: Option<f64> = if bytes_eq(score_slice, ".") {
+        .None
+    } else {
+        .Some(parse_finite_f64_bytes(score_slice, line_no)?)
+    }
+
+    let strand: GffStrand = parse_gff_strand(line[c6a..c6b], line_no)?
+    let phase: Option<GffPhase> = parse_gff_phase(line[c7a..c7b], line_no)?
+    let attributes: Vec<GffAttribute> = parse_gff_attributes(line[c8a..c8b], line_no)?
+
+    GffRecord {
+        seqid,
+        source,
+        feature_type,
+        start,
+        end,
+        score,
+        strand,
+        phase,
+        attributes,
+    }
+}
+
+/// Parse a single 9-column GFF3 record line.
+pub fn parse_gff_record(line: str) -> GffRecord fails { BioError } {
+    let raw: [u8] = strip_trailing_cr(line)
+    if raw.len() == 0u64 { fail .Empty }
+    parse_gff_record_bytes(raw, 1u64)?
+}
+
+/// Parse a GFF3 document from raw bytes. If `capture_fasta` is `true`, any sequences following
+/// a `##FASTA` directive are parsed into `GffDocument.fasta_records`; otherwise parsing stops at `##FASTA`.
+pub fn parse_gff_bytes_with_options(src: [u8], capture_fasta: bool) -> GffDocument fails { BioError } {
+    let directives: Vec<GffDirective> = Vec.new<GffDirective>()
+    let records: Vec<GffRecord> = Vec.new<GffRecord>()
+    let fasta_records: Vec<FastaRecord> = Vec.new<FastaRecord>()
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        let line: [u8] = src[lo..hi]
+        pos = next_pos
+
+        let (tlo, thi): (u64, u64) = trim_ascii_bounds(line)
+        if tlo == thi { continue }
+
+        if bytes_starts_with(line, "##") {
+            let dir: GffDirective = parse_gff_directive(line[0u64..thi], line_no, lo)?
+            let is_fasta: bool = dir is .Fasta
+            directives.push(move dir)
+            if is_fasta {
+                if capture_fasta && pos < src.len() {
+                    fasta_records = parse_fasta_bytes(src[pos..src.len()])?
+                }
+                break
+            }
+            continue
+        }
+        if line[0u64] == 35u8 {
+            // Single '#' comment line: ignored.
+            continue
+        }
+        records.push(parse_gff_record_bytes(line, line_no)?)
+    }
+
+    GffDocument { directives, records, fasta_records }
+}
+
+/// Parse a GFF3 document from raw bytes, capturing embedded `##FASTA` sequences when present.
+pub fn parse_gff_bytes(src: [u8]) -> GffDocument fails { BioError } {
+    parse_gff_bytes_with_options(src, true)?
+}
+
+/// Parse a GFF3 document from UTF-8 text, capturing embedded `##FASTA` sequences when present.
+pub fn parse_gff(src: str) -> GffDocument fails { BioError } {
+    let raw: [u8] = src
+    parse_gff_bytes_with_options(raw, true)?
+}
+
+/// Append a single GFF3 feature record (without trailing newline) into `out`.
+priv fn write_gff_record_into(mut out: std.bytes.Bytes, rec: GffRecord) {
+    push_gff_percent_encoded(mut out, rec.seqid, false)
+    out.push_byte(9u8)
+    push_gff_percent_encoded(mut out, rec.source, false)
+    out.push_byte(9u8)
+    push_gff_percent_encoded(mut out, rec.feature_type, false)
+    out.push_byte(9u8)
+    out.push_u64(rec.start)
+    out.push_byte(9u8)
+    out.push_u64(rec.end)
+    out.push_byte(9u8)
+
+    if rec.score is .Some(sc) {
+        push_f64_compact(mut out, sc)
+    } else {
+        out.push_byte(46u8)
+    }
+    out.push_byte(9u8)
+
+    let sb: u8 = match rec.strand {
+        .Forward => 43u8,
+        .Reverse => 45u8,
+        .None => 46u8,
+        .Unknown => 63u8,
+    }
+    out.push_byte(sb)
+    out.push_byte(9u8)
+
+    match rec.phase {
+        .None => out.push_byte(46u8),
+        .Some(.Zero) => out.push_byte(48u8),
+        .Some(.One) => out.push_byte(49u8),
+        .Some(.Two) => out.push_byte(50u8),
+    }
+    out.push_byte(9u8)
+
+    if rec.attributes.len() == 0u64 {
+        out.push_byte(46u8)
+        return
+    }
+    for i in 0u64..rec.attributes.len() {
+        if i > 0u64 { out.push_byte(59u8) }
+        let attr: view GffAttribute = rec.attributes.get_view(i) ?? continue
+        push_gff_percent_encoded(mut out, attr.key, true)
+        out.push_byte(61u8)
+        for j in 0u64..attr.values.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            push_gff_percent_encoded(mut out, attr.values[j], true)
+        }
+    }
+}
+
+/// Serialize a single `GffRecord` as a 9-column tab-separated line (without trailing newline).
+pub fn write_gff_record(rec: GffRecord) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_gff_record_into(mut out, rec)
+    out.to_str() ?? ""
+}
+
+/// Serialize a complete `GffDocument` (directives, feature records, and embedded `##FASTA` section if present).
+pub fn write_gff(doc: GffDocument) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_fasta_dir: bool = false
+
+    for dir in doc.directives {
+        match dir {
+            .GffVersion(v) => {
+                out.push_str("##gff-version ")
+                out.push_str(v)
+                out.push_byte(10u8)
+            },
+            .SequenceRegion(sr) => {
+                out.push_str("##sequence-region ")
+                out.push_str(sr.seqid)
+                out.push_byte(32u8)
+                out.push_u64(sr.start)
+                out.push_byte(32u8)
+                out.push_u64(sr.end)
+                out.push_byte(10u8)
+            },
+            .ForwardRefsResolved => {
+                out.push_str("###\n")
+            },
+            .Fasta => {
+                has_fasta_dir = true
+            },
+            .Other { key, value } => {
+                out.push_str("##")
+                out.push_str(key)
+                if !value.is_empty() {
+                    out.push_byte(32u8)
+                    out.push_str(value)
+                }
+                out.push_byte(10u8)
+            },
+        }
+    }
+
+    for rec in doc.records {
+        write_gff_record_into(mut out, rec)
+        out.push_byte(10u8)
+    }
+
+    if has_fasta_dir || doc.fasta_records.len() > 0u64 {
+        out.push_str("##FASTA\n")
+        for f in doc.fasta_records {
+            write_fasta_record_into(mut out, f, 80u64)
+        }
+    }
+
+    out.to_str() ?? ""
+}

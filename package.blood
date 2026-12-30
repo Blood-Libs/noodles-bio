@@ -1,0 +1,9 @@
+/// Pure Blood bioinformatics core standard format parsers, writers, indexers, and sequence utilities:
+/// FASTA + FAI + IUPAC/GC/Translation, FASTQ + Phred33/64, VCF 4.3, GFF3, BED3/4/6/12, and SAM 1.6 + CIGAR.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "noodles_bio"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

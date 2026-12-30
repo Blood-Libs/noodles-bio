@@ -1,0 +1,94 @@
+/// Error types for pure Blood bioinformatics format parsers, writers, indexers, and sequence utilities.
+namespace noodles_bio
+
+/// Errors returned while parsing, indexing, validating, or transforming bioinformatics records.
+@derive(Copy, Eq, Show)
+pub enum BioError {
+    /// Input buffer or string is empty where content is required.
+    Empty,
+    /// Input bytes contain invalid UTF-8 starting near byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Malformed or out-of-range integer or floating-point value on 1-based `line`.
+    InvalidNumber { pub line: u64 },
+    /// Malformed FASTA definition line (`>name [description]`) on 1-based `line`.
+    InvalidFastaHeader { pub line: u64 },
+    /// Unexpected non-empty sequence data encountered before the first FASTA `>` header on 1-based `line`.
+    UnexpectedFastaData { pub line: u64 },
+    /// Malformed FASTA index (`.fai`) record on 1-based `line`.
+    InvalidFaiRecord { pub line: u64 },
+    /// Inconsistent FASTA sequence line width or base count while building `.fai` index on 1-based `line`.
+    InvalidFaiGeometry { pub line: u64 },
+    /// Invalid 1-based inclusive slice range `[start, end]` for sequence of length `len`.
+    InvalidSliceRange { pub start: u64, pub end: u64, pub len: u64 },
+    /// Invalid IUPAC nucleotide byte `byte` at 0-based offset `at`.
+    InvalidIupacBase { pub byte: u8, pub at: u64 },
+    /// Malformed FASTQ header line (`@name [description]`) on 1-based `line`.
+    InvalidFastqHeader { pub line: u64 },
+    /// Malformed FASTQ separator line (must start with `+`) on 1-based `line`.
+    InvalidFastqSeparator { pub line: u64 },
+    /// FASTQ sequence length (`seq_len`) does not match quality string length (`qual_len`) on 1-based `line`.
+    FastqLengthMismatch { pub line: u64, pub seq_len: u64, pub qual_len: u64 },
+    /// Phred quality score byte `byte` is out of range for the selected encoding on 1-based `line`.
+    InvalidPhredScore { pub byte: u8, pub line: u64 },
+    /// FASTQ record ended before all 4 required lines were present at 1-based `line`.
+    TruncatedFastqRecord { pub line: u64 },
+    /// Malformed VCF 4.3 meta-information (`##...`) or column header (`#CHROM...`) line on 1-based `line`.
+    InvalidVcfHeader { pub line: u64 },
+    /// VCF document is missing required `##fileformat=` or `#CHROM` header lines.
+    MissingVcfHeader,
+    /// Malformed VCF 4.3 variant record on 1-based `line`.
+    InvalidVcfRecord { pub line: u64 },
+    /// Malformed VCF `GT` genotype field on 1-based `line`.
+    InvalidVcfGenotype { pub line: u64 },
+    /// Malformed GFF3 directive (`##...`) on 1-based `line`.
+    InvalidGffDirective { pub line: u64 },
+    /// Malformed GFF3 9-column feature record on 1-based `line`.
+    InvalidGffRecord { pub line: u64 },
+    /// Invalid RFC 3986 percent-encoding escape sequence (`%HH`) on 1-based `line`.
+    InvalidPercentEncoding { pub line: u64 },
+    /// Malformed BED record (BED3/4/6/12) on 1-based `line`.
+    InvalidBedRecord { pub line: u64 },
+    /// Inconsistent BED12 exon block geometry (`blockCount`, `blockSizes`, `blockStarts`) on 1-based `line`.
+    InvalidBedBlock { pub line: u64 },
+    /// Malformed SAM 1.6 header line (`@HD`/`@SQ`/`@RG`/`@PG`/`@CO`) on 1-based `line`.
+    InvalidSamHeader { pub line: u64 },
+    /// Malformed SAM 1.6 11-column alignment record on 1-based `line`.
+    InvalidSamRecord { pub line: u64 },
+    /// Malformed SAM CIGAR string at 0-based byte offset `at`.
+    InvalidCigar { pub at: u64 },
+    /// Malformed SAM optional data tag (`TAG:TYPE:VALUE`) on 1-based `line`.
+    InvalidSamTag { pub line: u64 },
+}
+
+/// Format a `BioError` as a human-readable diagnostic string.
+pub fn BioError.format(e: BioError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence near byte offset ${at}",
+        .InvalidNumber { line } => "invalid numeric value at line ${line}",
+        .InvalidFastaHeader { line } => "invalid FASTA header at line ${line}",
+        .UnexpectedFastaData { line } => "unexpected FASTA sequence data before header at line ${line}",
+        .InvalidFaiRecord { line } => "invalid FASTA index (.fai) record at line ${line}",
+        .InvalidFaiGeometry { line } => "inconsistent FASTA line width or base count for FAI indexing at line ${line}",
+        .InvalidSliceRange { start, end, len } => "invalid 1-based slice range ${start}..=${end} for sequence length ${len}",
+        .InvalidIupacBase { byte, at } => "invalid IUPAC nucleotide byte ${byte} at offset ${at}",
+        .InvalidFastqHeader { line } => "invalid FASTQ header line at line ${line}",
+        .InvalidFastqSeparator { line } => "invalid FASTQ '+' separator line at line ${line}",
+        .FastqLengthMismatch { line, seq_len, qual_len } => "FASTQ sequence length (${seq_len}) != quality length (${qual_len}) at line ${line}",
+        .InvalidPhredScore { byte, line } => "invalid Phred quality byte ${byte} at line ${line}",
+        .TruncatedFastqRecord { line } => "truncated FASTQ 4-line record starting at line ${line}",
+        .InvalidVcfHeader { line } => "invalid VCF 4.3 header at line ${line}",
+        .MissingVcfHeader => "missing required VCF header (#CHROM or ##fileformat)",
+        .InvalidVcfRecord { line } => "invalid VCF 4.3 record at line ${line}",
+        .InvalidVcfGenotype { line } => "invalid VCF genotype (GT) at line ${line}",
+        .InvalidGffDirective { line } => "invalid GFF3 directive at line ${line}",
+        .InvalidGffRecord { line } => "invalid GFF3 record at line ${line}",
+        .InvalidPercentEncoding { line } => "invalid RFC 3986 percent-encoding at line ${line}",
+        .InvalidBedRecord { line } => "invalid BED record at line ${line}",
+        .InvalidBedBlock { line } => "inconsistent BED12 block geometry at line ${line}",
+        .InvalidSamHeader { line } => "invalid SAM 1.6 header at line ${line}",
+        .InvalidSamRecord { line } => "invalid SAM 1.6 alignment record at line ${line}",
+        .InvalidCigar { at } => "invalid SAM CIGAR string at byte offset ${at}",
+        .InvalidSamTag { line } => "invalid SAM optional tag at line ${line}",
+    }
+}

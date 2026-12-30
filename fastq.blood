@@ -1,0 +1,365 @@
+/// FASTQ 4-line parser/writer and Phred33/Phred64 quality score statistics, conversions,
+/// error probabilities, and sliding-window quality trimming.
+namespace noodles_bio
+
+/// ASCII offset encoding for FASTQ Phred quality scores.
+@derive(Copy, Eq, Show)
+pub enum PhredEncoding {
+    /// Sanger / Illumina 1.8+ (ASCII `33..=126`, representing Q0..=Q93).
+    Phred33,
+    /// Solexa / Illumina 1.3–1.7 (ASCII `64..=126`, representing Q0..=Q62).
+    Phred64,
+}
+
+/// A single 4-line FASTQ record (`@name [description]`, sequence, `+`, quality scores).
+@derive(Eq, Show)
+pub struct FastqRecord {
+    pub name: str,
+    pub description: Option<str>,
+    pub sequence: Vec<u8>,
+    pub quality: Vec<u8>,
+}
+
+/// Return the valid inclusive ASCII byte bounds `(lo, hi)` for `encoding`.
+@inline
+priv fn phred_bounds(encoding: PhredEncoding) -> (u8, u8) {
+    match encoding {
+        .Phred33 => (33u8, 126u8),
+        .Phred64 => (64u8, 126u8),
+    }
+}
+
+/// Zero-allocation validator: returns `true` iff every byte in `qual` is a valid ASCII Phred score for `encoding`.
+pub fn is_valid_phred(qual: [u8], encoding: PhredEncoding) -> bool {
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < lo || b > hi { return false }
+    }
+    true
+}
+
+/// Decode a single ASCII Phred character into its integer quality score (`0..=93` or `0..=62`).
+pub fn phred_score(byte: u8, encoding: PhredEncoding) -> u8 fails { BioError } {
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    if byte < lo || byte > hi {
+        fail .InvalidPhredScore { byte, line: 1u64 }
+    }
+    byte - lo
+}
+
+/// Encode an integer Phred quality score (`0..=93` for Phred33, `0..=62` for Phred64) into its ASCII byte.
+pub fn phred_char(q: u8, encoding: PhredEncoding) -> u8 fails { BioError } {
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    let max_q: u8 = hi - lo
+    if q > max_q {
+        fail .InvalidPhredScore { byte: q, line: 1u64 }
+    }
+    lo + q
+}
+
+/// Compute base-calling error probability `P = 10^(-Q / 10)` from an integer Phred quality score `q`.
+pub fn phred_error_probability(q: u8) -> f64 {
+    10.0f64.pow(-(q.to_f64()) / 10.0)
+}
+
+/// Convert a Phred64 quality slice (ASCII `64..=126`, Q0..Q62) into Phred33 (ASCII `33..=95`).
+pub fn phred64_to_phred33(qual: [u8]) -> Vec<u8> fails { BioError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(qual.len())
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < 64u8 || b > 126u8 {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+        out.push(b - 31u8)
+    }
+    out
+}
+
+/// Convert a Phred33 quality slice with Q0..Q62 (ASCII `33..=95`) into Phred64 (ASCII `64..=126`).
+pub fn phred33_to_phred64(qual: [u8]) -> Vec<u8> fails { BioError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(qual.len())
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < 33u8 || b > 95u8 {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+        out.push(b + 31u8)
+    }
+    out
+}
+
+/// Parse a FASTQ `@name [description]` header line.
+priv fn parse_fastq_header(line_bytes: [u8], line_no: u64, byte_offset: u64) -> (str, Option<str>) fails { BioError } {
+    if line_bytes.len() < 2u64 || line_bytes[0u64] != 64u8 {
+        fail .InvalidFastqHeader { line: line_no }
+    }
+    let body: [u8] = line_bytes[1u64..line_bytes.len()]
+    let name_end: u64 = 0u64
+    while name_end < body.len() && !is_ascii_ws(body[name_end]) {
+        name_end += 1u64
+    }
+    if name_end == 0u64 {
+        fail .InvalidFastqHeader { line: line_no }
+    }
+    let name: str = bytes_to_str(body[0u64..name_end], byte_offset + 1u64)?
+    let rest: [u8] = body[name_end..body.len()]
+    let (dlo, dhi): (u64, u64) = trim_ascii_bounds(rest)
+    let desc: Option<str> = if dlo < dhi {
+        .Some(bytes_to_str(rest[dlo..dhi], byte_offset + 1u64 + name_end + dlo)?)
+    } else {
+        .None
+    }
+    (name, desc)
+}
+
+/// Parse FASTQ 4-line records from raw bytes using the given `PhredEncoding` (CRLF or LF).
+pub fn parse_fastq_with_encoding(src: [u8], encoding: PhredEncoding) -> Vec<FastqRecord> fails { BioError } {
+    let records: Vec<FastqRecord> = Vec.new<FastqRecord>()
+    let (qlo, qhi): (u8, u8) = phred_bounds(encoding)
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+
+    while pos < src.len() {
+        let .Some((hlo, hhi, hnext)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        let hdr_line_no: u64 = line_no
+
+        // Skip trailing blank lines at EOF cleanly.
+        if hlo == hhi {
+            let probe: u64 = hnext
+            let only_blank: bool = true
+            while probe < src.len() {
+                let b: u8 = src[probe]
+                if b != 10u8 && b != 13u8 {
+                    only_blank = false
+                    break
+                }
+                probe += 1u64
+            }
+            if only_blank { break }
+            fail .InvalidFastqHeader { line: hdr_line_no }
+        }
+
+        let (name, description): (str, Option<str>) = parse_fastq_header(src[hlo..hhi], hdr_line_no, hlo)?
+        pos = hnext
+
+        // Line 2: sequence
+        let .Some((slo, shi, snext)) = next_line_span(src, pos) else {
+            fail .TruncatedFastqRecord { line: hdr_line_no }
+        }
+        line_no += 1u64
+        let seq_slice: [u8] = src[slo..shi]
+        pos = snext
+
+        // Line 3: '+' separator (optionally followed by repeated header text)
+        let .Some((plo, phi, pnext)) = next_line_span(src, pos) else {
+            fail .TruncatedFastqRecord { line: hdr_line_no }
+        }
+        line_no += 1u64
+        let plus_line: [u8] = src[plo..phi]
+        if plus_line.len() == 0u64 || plus_line[0u64] != 43u8 {
+            fail .InvalidFastqSeparator { line: line_no }
+        }
+        pos = pnext
+
+        // Line 4: Phred quality scores
+        let .Some((qstart, qend, qnext)) = next_line_span(src, pos) else {
+            fail .TruncatedFastqRecord { line: hdr_line_no }
+        }
+        line_no += 1u64
+        let qual_slice: [u8] = src[qstart..qend]
+        pos = qnext
+
+        if seq_slice.len() != qual_slice.len() {
+            fail .FastqLengthMismatch { line: line_no, seq_len: seq_slice.len(), qual_len: qual_slice.len() }
+        }
+
+        let seq: Vec<u8> = Vec.with_capacity<u8>(seq_slice.len())
+        let qual: Vec<u8> = Vec.with_capacity<u8>(qual_slice.len())
+        for i in 0u64..seq_slice.len() {
+            let qb: u8 = qual_slice[i]
+            if qb < qlo || qb > qhi {
+                fail .InvalidPhredScore { byte: qb, line: line_no }
+            }
+            seq.push(seq_slice[i])
+            qual.push(qb)
+        }
+
+        records.push(FastqRecord { name, description, sequence: seq, quality: qual })
+    }
+
+    records
+}
+
+/// Parse FASTQ records from raw bytes using standard Phred33 encoding.
+pub fn parse_fastq_bytes(src: [u8]) -> Vec<FastqRecord> fails { BioError } {
+    parse_fastq_with_encoding(src, .Phred33)?
+}
+
+/// Parse FASTQ records from UTF-8 text using standard Phred33 encoding.
+pub fn parse_fastq(src: str) -> Vec<FastqRecord> fails { BioError } {
+    let raw: [u8] = src
+    parse_fastq_with_encoding(raw, .Phred33)?
+}
+
+/// Append a single FASTQ record into `out`.
+priv fn write_fastq_record_into(mut out: std.bytes.Bytes, rec: FastqRecord) {
+    out.push_byte(64u8)
+    out.push_str(rec.name)
+    if rec.description is .Some(desc) {
+        if !desc.is_empty() {
+            out.push_byte(32u8)
+            out.push_str(desc)
+        }
+    }
+    out.push_byte(10u8)
+    out.push_bytes(rec.sequence.view_of())
+    out.push_byte(10u8)
+    out.push_byte(43u8)
+    out.push_byte(10u8)
+    out.push_bytes(rec.quality.view_of())
+    out.push_byte(10u8)
+}
+
+/// Serialize a single `FastqRecord` into 4-line FASTQ format.
+pub fn write_fastq_record(rec: FastqRecord) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rec.name.len() + rec.sequence.len() * 2u64 + 16u64)
+    write_fastq_record_into(mut out, rec)
+    out.to_str() ?? ""
+}
+
+/// Serialize a slice of `FastqRecord` values into FASTQ format.
+pub fn write_fastq(records: [FastqRecord]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for rec in records {
+        write_fastq_record_into(mut out, rec)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute arithmetic mean Phred quality score for `qual`. Returns `0.0` for empty input.
+pub fn mean_quality(qual: [u8], encoding: PhredEncoding) -> f64 fails { BioError } {
+    if qual.len() == 0u64 { return 0.0 }
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    let sum: u64 = 0u64
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < lo || b > hi {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+        sum += (b - lo).to_u64()
+    }
+    sum.to_f64() / qual.len().to_f64()
+}
+
+/// Compute mean base error probability across `qual` (`mean(10^(-Q_i / 10))`). Returns `0.0` for empty input.
+pub fn mean_error_probability(qual: [u8], encoding: PhredEncoding) -> f64 fails { BioError } {
+    if qual.len() == 0u64 { return 0.0 }
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    let err_sum: f64 = 0.0
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < lo || b > hi {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+        err_sum = err_sum + phred_error_probability(b - lo)
+    }
+    err_sum / qual.len().to_f64()
+}
+
+/// Compute the fraction of bases with Phred quality `>= min_q` in `[0.0, 1.0]`. Returns `0.0` for empty input.
+pub fn fraction_at_least_q(qual: [u8], encoding: PhredEncoding, min_q: u8) -> f64 fails { BioError } {
+    if qual.len() == 0u64 { return 0.0 }
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    let hits: u64 = 0u64
+    for i in 0u64..qual.len() {
+        let b: u8 = qual[i]
+        if b < lo || b > hi {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+        if b - lo >= min_q {
+            hits += 1u64
+        }
+    }
+    hits.to_f64() / qual.len().to_f64()
+}
+
+/// Fraction of bases with Phred quality `>= 20` (<= 1% error probability).
+pub fn q20_ratio(qual: [u8], encoding: PhredEncoding) -> f64 fails { BioError } {
+    fraction_at_least_q(qual, encoding, 20u8)?
+}
+
+/// Fraction of bases with Phred quality `>= 30` (<= 0.1% error probability).
+pub fn q30_ratio(qual: [u8], encoding: PhredEncoding) -> f64 fails { BioError } {
+    fraction_at_least_q(qual, encoding, 30u8)?
+}
+
+/// Trim low-quality ends and 3' tail using a sliding window of width `window_size` and threshold `min_q`.
+/// - Trims leading bases with `Q < min_q`.
+/// - When `window_size > 1`, cuts at the first sliding window whose mean quality drops below `min_q`.
+/// - Trims any remaining trailing bases with `Q < min_q`.
+/// Preserves `sequence.len() == quality.len()`.
+pub fn trim_low_quality(rec: FastqRecord, encoding: PhredEncoding, window_size: u64, min_q: u8) -> FastqRecord fails { BioError } {
+    let n: u64 = rec.sequence.len()
+    if n != rec.quality.len() {
+        fail .FastqLengthMismatch { line: 1u64, seq_len: n, qual_len: rec.quality.len() }
+    }
+    let (lo, hi): (u8, u8) = phred_bounds(encoding)
+    for i in 0u64..n {
+        let b: u8 = rec.quality[i]
+        if b < lo || b > hi {
+            fail .InvalidPhredScore { byte: b, line: 1u64 }
+        }
+    }
+
+    // Trim leading bases strictly below min_q.
+    let start: u64 = 0u64
+    while start < n && (rec.quality[start] - lo) < min_q {
+        start += 1u64
+    }
+
+    let end: u64 = n
+    if start < end {
+        let rem: u64 = end - start
+        if window_size > 1u64 && rem >= window_size {
+            let threshold: u64 = min_q.to_u64() * window_size
+            let win_sum: u64 = 0u64
+            for k in 0u64..window_size {
+                win_sum += (rec.quality[start + k] - lo).to_u64()
+            }
+            if win_sum < threshold {
+                end = start
+            } else {
+                let left: u64 = start
+                while left + window_size < n {
+                    win_sum = win_sum - (rec.quality[left] - lo).to_u64() + (rec.quality[left + window_size] - lo).to_u64()
+                    left += 1u64
+                    if win_sum < threshold {
+                        end = left + window_size - 1u64
+                        break
+                    }
+                }
+            }
+        }
+        // Trim trailing bases strictly below min_q.
+        while end > start && (rec.quality[end - 1u64] - lo) < min_q {
+            end -= 1u64
+        }
+    }
+
+    let out_len: u64 = if end > start { end - start } else { 0u64 }
+    let seq: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    let qual: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    for i in start..end {
+        seq.push(rec.sequence[i])
+        qual.push(rec.quality[i])
+    }
+
+    FastqRecord {
+        name: rec.name.clone(),
+        description: rec.description.clone(),
+        sequence: seq,
+        quality: qual,
+    }
+}

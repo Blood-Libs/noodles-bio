@@ -1,0 +1,264 @@
+/// Unit and specification tests for GFF3 (Sequence Ontology), BED (BED3/4/6/12 UCSC),
+/// and SAM 1.6 + CIGAR (HTS-specs & upstream noodles cases).
+namespace noodles_bio
+
+// --- GFF3 Tests ---
+
+test "gff3: directives, percent-encoding, multi-value Parent, ###, and embedded ##FASTA" {
+    let gff_src: str = "##gff-version 3\n"
+    gff_src.push("##sequence-region ctg123 1 1497228\n")
+    gff_src.push("# comment line ignored\n")
+    gff_src.push("ctg123\t.\tgene\t1000\t9000\t.\t+\t.\tID=gene00001;Name=EDEN;Note=a%2Cb%3Bc%3Dd%26e%25f\n")
+    gff_src.push("ctg123\t.\texon\t1300\t1500\t42.5\t-\t.\tID=exon00001;Parent=mRNA00001,mRNA00002\n")
+    gff_src.push("ctg123\t.\tCDS\t1201\t1500\t.\t?\t2\tID=cds00001;Parent=mRNA00001;\n")
+    gff_src.push("###\n")
+    gff_src.push("##FASTA\n")
+    gff_src.push(">ctg123\nACGTACGT\nTGCA\n")
+
+    let doc: GffDocument = parse_gff(gff_src)?
+    assert doc.directives.len() == 4u64
+    assert doc.directives[0u64] == .GffVersion("3")
+    assert doc.directives[1u64] == .SequenceRegion(GffSequenceRegion { seqid: "ctg123", start: 1u64, end: 1497228u64 })
+    assert doc.directives[2u64] == .ForwardRefsResolved
+    assert doc.directives[3u64] == .Fasta
+
+    assert doc.records.len() == 3u64
+    assert doc.records[0u64].id() == .Some("gene00001")
+    assert doc.records[0u64].len() == 8001u64
+    assert doc.records[0u64].get_attribute("Note") == .Some(["a,b;c=d&e%f"])
+    assert doc.records[1u64].score == .Some(42.5)
+    assert doc.records[1u64].strand == .Reverse
+    assert doc.records[1u64].parents() == ["mRNA00001", "mRNA00002"]
+    assert doc.records[2u64].strand == .Unknown
+    assert doc.records[2u64].phase == .Some(.Two)
+
+    // Embedded FASTA captured
+    assert doc.fasta_records.len() == 1u64
+    assert doc.fasta_records[0u64].name == "ctg123"
+    assert bytes_eq(doc.fasta_records[0u64].sequence.view_of(), "ACGTACGTTGCA")
+
+    // Option to stop at ##FASTA without parsing sequences
+    let no_fa: GffDocument = parse_gff_bytes_with_options(gff_src, false)?
+    assert no_fa.records.len() == 3u64
+    assert no_fa.fasta_records.len() == 0u64
+
+    // Lossless roundtrip
+    let wire: str = write_gff(doc)
+    assert parse_gff(wire)? == doc
+}
+
+test "gff3: percent encoding/decoding parity with upstream noodles-gff and error rejection" {
+    assert gff_percent_encode("noodles") == "noodles"
+    assert gff_percent_encode("8,13") == "8%2C13"
+    assert gff_percent_encode("\t\n\r%;=&,") == "%09%0A%0D%25%3B%3D%26%2C"
+    assert gff_percent_decode("%09%0A%0D%25%3B%3D%26%2C")? == "\t\n\r%;=&,"
+    assert gff_percent_decode("8%2c13")? == "8,13"
+
+    // Malformed percent sequences and bad columns
+    assert (try gff_percent_decode("bad%2")).is_err()
+    assert (try gff_percent_decode("bad%ZZ")).is_err()
+    assert (try parse_gff_record("only\tthree\tcols")).is_err()
+    assert (try parse_gff_record("sq0\t.\tgene\t0\t10\t.\t+\t.\t.")).is_err()
+    assert (try parse_gff_record("sq0\t.\tgene\t20\t10\t.\t+\t.\t.")).is_err()
+    assert (try parse_gff_record("sq0\t.\tgene\t1\t10\t.\tX\t.\t.")).is_err()
+    assert (try parse_gff_record("sq0\t.\tgene\t1\t10\t.\t+\t3\t.")).is_err()
+}
+
+// --- BED Tests ---
+
+test "bed: BED3, BED4, BED6, BED12 with UCSC track/browser/# headers and roundtrip" {
+    let bed_src: str = "browser position chr7:127471196-127495720\n"
+    bed_src.push("track name=\"ItemRGBDemo\" description=\"Item RGB\" itemRgb=\"On\"\n")
+    bed_src.push("# comment ignored\n")
+    bed_src.push("chr7\t100\t200\n")
+    bed_src.push("chr7\t200\t350\tfeat4\n")
+    bed_src.push("chr7\t400\t600\tfeat6\t900\t-\n")
+    bed_src.push("chr7\t127471196\t127472363\tPos1\t0\t+\t127471196\t127472363\t255,0,0\t2\t567,488,\t0,679,\n")
+
+    let recs: Vec<BedRecord> = parse_bed(bed_src)?
+    assert recs.len() == 4u64
+
+    assert recs[0u64].detected_format() == .Bed3
+    assert recs[0u64].len() == 100u64
+    assert !recs[0u64].overlaps(recs[1u64]) // half-open [100,200) and [200,350) do not overlap
+
+    assert recs[1u64].detected_format() == .Bed4
+    assert recs[1u64].name == .Some("feat4")
+
+    assert recs[2u64].detected_format() == .Bed6
+    assert recs[2u64].score == .Some(900u16)
+    assert recs[2u64].strand == .Some(.Reverse)
+
+    assert recs[3u64].detected_format() == .Bed12
+    assert recs[3u64].item_rgb == .Some(BedRgb { r: 255u8, g: 0u8, b: 0u8 })
+    assert recs[3u64].block_count == .Some(2u32)
+    assert recs[3u64].block_sizes == [567u64, 488u64]
+    assert recs[3u64].block_starts == [0u64, 679u64]
+
+    let wire: str = write_bed(recs.view_of())
+    assert parse_bed(wire)? == recs
+
+    // Space-separated BED3 + overlap check
+    let sp: Vec<BedRecord> = parse_bed("chr1 10 50\nchr1 49 80\n")?
+    assert sp.len() == 2u64
+    assert sp[0u64].overlaps(sp[1u64])
+}
+
+test "bed: strict coordinate, score, RGB, and BED12 block validation" {
+    assert (try parse_bed_record("chr1\t200\t100")).is_err() // start > end
+    assert (try parse_bed_record("chr1\t0\t10\tn\t1001\t+")).is_err() // score > 1000
+    assert (try parse_bed_record("chr1\t0\t10\tn\t500\t?")).is_err() // invalid strand
+    assert (try parse_bed_record("chr1\t10\t20\tn\t0\t+\t15\t12\t0,0,0")).is_err() // thickStart > thickEnd
+    assert (try parse_bed_record("chr1\t10\t20\tn\t0\t+\t10\t25\t0,0,0")).is_err() // thickEnd > end
+    assert (try parse_bed_record("chr1\t10\t20\tn\t0\t+\t10\t20\t256,0,0")).is_err() // R > 255
+    assert (try parse_bed_record("chr1\t0\t100\tn\t0\t+\t0\t100\t0\t2\t50\t0,50")).is_err() // block_sizes len mismatch
+    assert (try parse_bed_record("chr1\t0\t100\tn\t0\t+\t0\t100\t0\t2\t50,50\t1,50")).is_err() // first block_start != 0
+    assert (try parse_bed_record("chr1\t0\t100\tn\t0\t+\t0\t100\t0\t2\t60,40\t0,50")).is_err() // overlapping blocks (60 > 50)
+    assert (try parse_bed_record("chr1\t0\t100\tn\t0\t+\t0\t100\t0\t2\t40,40\t0,50")).is_err() // last block ends at 90 != 100
+}
+
+// --- SAM 1.6 & CIGAR Tests ---
+
+test "sam: official SAM 1.6 example headers, flags, CIGAR lengths, and all tag types A/i/f/Z/H/B" {
+    let sam_src: str = "@HD\tVN:1.6\tSO:coordinate\n"
+    sam_src.push("@SQ\tSN:ref\tLN:45\n")
+    sam_src.push("@RG\tID:rg1\tSM:sample1\n")
+    sam_src.push("@PG\tID:bwa\tPN:bwa\tVN:0.7.17\n")
+    sam_src.push("@CO\tOfficial SAM 1.6 example alignment\n")
+    sam_src.push("r001\t99\tref\t7\t30\t8M2I4M1D3M\t=\t37\t39\tTTAGATAAAGGATACTG\t*\tNM:i:3\tRG:Z:rg1\tXS:A:+\tAS:f:12.5\tHX:H:0A1BFF\n")
+    sam_src.push("r002\t0\tref\t9\t30\t3S6M1P1I4M\t*\t0\t0\tAAAAGATAAGGATA\tIIIIIIIIIIIIII\tBc:B:c,-128,0,127\tBC:B:C,0,255\tBs:B:s,-10,10\tBS:B:S,65535\tBi:B:i,-5,5\tBI:B:I,4294967295\tBf:B:f,1.5,-2.25\tBe:B:c\n")
+    sam_src.push("r003\t2064\tref\t29\t17\t6H5M\t*\t0\t0\tTAGGC\t*\tSA:Z:ref,9,+,5S6M,30,1;\n")
+    sam_src.push("r004\t1812\t*\t0\t0\t*\t*\t0\t0\t*\t*\n")
+
+    let doc: SamDocument = parse_sam(sam_src)?
+    assert doc.header.lines.len() == 5u64
+    assert doc.records.len() == 4u64
+
+    // r001: flag 99 = PAIRED | PROPER_PAIR | MATE_REVERSE | READ1
+    let r0: view SamRecord = doc.records.get_view(0u64) ?? fail BioError.Empty
+    assert r0.is_paired()
+    assert r0.is_proper_pair()
+    assert r0.is_mapped()
+    assert !r0.is_reverse()
+    assert r0.is_mate_reverse()
+    assert r0.is_read1()
+    assert !r0.is_secondary()
+    assert !r0.is_duplicate()
+    assert !r0.is_supplementary()
+    assert r0.cigar.alignment_reference_len() == 16u64 // 8M + 4M + 1D + 3M
+    assert r0.cigar.alignment_query_len() == 17u64     // 8M + 2I + 4M + 3M
+    assert r0.get_tag("NM") == .Some(.Int(3i64))
+    assert r0.get_tag("RG") == .Some(.String("rg1"))
+    assert r0.get_tag("XS") == .Some(.Char(43u8))
+    assert r0.get_tag("AS") == .Some(.Float(12.5f32))
+    assert r0.get_tag("HX") == .Some(.Hex("0A1BFF"))
+
+    // r002: typed B: arrays
+    let r1: view SamRecord = doc.records.get_view(1u64) ?? fail BioError.Empty
+    assert r1.cigar.alignment_reference_len() == 10u64 // 6M + 4M
+    assert r1.cigar.alignment_query_len() == 14u64     // 3S + 6M + 1I + 4M
+    assert r1.get_tag("Bc") == .Some(.Array(.Int8([-128i8, 0i8, 127i8])))
+    assert r1.get_tag("BC") == .Some(.Array(.UInt8([0u8, 255u8])))
+    assert r1.get_tag("BI") == .Some(.Array(.UInt32([4294967295u32])))
+    assert r1.get_tag("Bf") == .Some(.Array(.Float([1.5f32, -2.25f32])))
+    assert r1.get_tag("Be") == .Some(.Array(.Int8([])))
+
+    // r003: flag 2064 = REVERSE (0x10) | SUPPLEMENTARY (0x800)
+    let r2: view SamRecord = doc.records.get_view(2u64) ?? fail BioError.Empty
+    assert r2.is_mapped()
+    assert r2.is_reverse()
+    assert r2.is_supplementary()
+    assert r2.cigar.alignment_reference_len() == 5u64
+    assert r2.cigar.alignment_query_len() == 5u64
+
+    // r004: flag 1812 = UNMAPPED (0x4) | REVERSE (0x10) | SECONDARY (0x100) | QC_FAIL (0x200) | DUPLICATE (0x400)
+    let r3: view SamRecord = doc.records.get_view(3u64) ?? fail BioError.Empty
+    let f3: SamFlags = r3.flags()
+    assert !f3.is_mapped()
+    assert f3.is_unmapped()
+    assert f3.is_secondary()
+    assert f3.is_qc_fail()
+    assert f3.is_duplicate()
+    assert !r3.is_mapped()
+    assert r3.is_unmapped()
+    assert r3.is_secondary()
+    assert r3.is_qc_fail()
+    assert r3.is_duplicate()
+    assert r3.cigar.is_empty()
+
+    // Lossless roundtrip
+    let wire: str = write_sam(doc)
+    assert parse_sam(wire)? == doc
+}
+
+test "sam cigar: all 9 operations (M/I/D/N/S/H/P/=/X), lengths, and strict rejections" {
+    let c: Cigar = parse_cigar("2H3S5=1X2I3D4N1P4M")?
+    assert c.ops.len() == 9u64
+    assert format_cigar(c) == "2H3S5=1X2I3D4N1P4M"
+    // Reference: 5= + 1X + 3D + 4N + 4M = 17
+    assert c.alignment_reference_len() == 17u64
+    // Query: 3S + 5= + 1X + 2I + 4M = 15
+    assert c.alignment_query_len() == 15u64
+
+    let star: Cigar = parse_cigar("*")?
+    assert star.is_empty()
+    assert format_cigar(star) == "*"
+
+    assert !is_valid_cigar("")
+    assert !is_valid_cigar("0M")
+    assert !is_valid_cigar("08M")
+    assert !is_valid_cigar("8Z")
+    assert !is_valid_cigar("M")
+    assert !is_valid_cigar("10")
+    assert !is_valid_cigar("4294967296M") // u32 overflow
+    assert is_valid_cigar("4294967295M")
+
+    // SAM record consistency rejections
+    assert (try parse_sam_record("r1\t0\tref\t1\t60\t5M\t*\t0\t0\tACGT\t*")).is_err()   // CIGAR query len 5 != SEQ len 4
+    assert (try parse_sam_record("r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIII")).is_err() // QUAL len 3 != SEQ len 4
+    assert (try parse_sam_record("r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\t*\tHX:H:ABC")).is_err() // odd hex length
+    assert (try parse_sam_record("r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\t*\tHX:H:ab")).is_err()  // lowercase hex rejected
+    assert (try parse_sam_record("r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\t*\tBc:B:c,128")).is_err() // i8 overflow
+    assert (try parse_sam("r1\t0\t*\t0\t0\t*\t*\t0\t0\t*\t*\n@HD\tVN:1.6\n")).is_err() // header after record
+}
+
+test "api: standalone record writers, BioError.format diagnostics, and helper coverage" {
+    let fa: FastaRecord = FastaRecord { name: "x", description: .None, sequence: [65u8, 67u8, 71u8, 84u8] }
+    assert write_fasta_record(fa, 2u64) == ">x\nAC\nGT\n"
+    assert format_fasta([fa]) == ">x\nACGT\n"
+
+    let fq: FastqRecord = FastqRecord { name: "q", description: .None, sequence: [65u8, 67u8], quality: [73u8, 73u8] }
+    assert write_fastq_record(fq) == "@q\nAC\n+\nII\n"
+
+    let br: BedRecord = parse_bed_record("chr1\t10\t20\tf1\t500\t+")?
+    assert write_bed_record(br) == "chr1\t10\t20\tf1\t500\t+"
+    assert write_bed_record_with_format(br, .Bed3) == "chr1\t10\t20"
+    assert write_bed_record_with_format(br, .Bed4) == "chr1\t10\t20\tf1"
+
+    let gr: GffRecord = parse_gff_record("sq0\tNOODLES\tgene\t8\t13\t.\t+\t.\tID=g0")?
+    assert write_gff_record(gr) == "sq0\tNOODLES\tgene\t8\t13\t.\t+\t.\tID=g0"
+
+    let hdr: VcfHeader = VcfHeader {
+        file_format: "VCFv4.3",
+        infos: [],
+        formats: [],
+        filters: [],
+        contigs: [],
+        alts: [],
+        other_meta: [],
+        sample_names: [],
+    }
+    let vr: VcfRecord = parse_vcf_record("chr1\t42\t.\tA\tG\t.\tPASS\tCUSTOM=ok", hdr)?
+    assert write_vcf_record(vr) == "chr1\t42\t.\tA\tG\t.\tPASS\tCUSTOM=ok"
+
+    let sr: SamRecord = parse_sam_record("r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII")?
+    assert write_sam_record(sr) == "r1\t0\tref\t1\t60\t4M\t*\t0\t0\tACGT\tIIII"
+
+    // Error formatting produces non-empty diagnostics
+    assert !BioError.Empty.format().is_empty()
+    assert !BioError.InvalidCigar { at: 3u64 }.format().is_empty()
+    assert !BioError.FastqLengthMismatch { line: 4u64, seq_len: 5u64, qual_len: 4u64 }.format().is_empty()
+    assert !BioError.InvalidSliceRange { start: 0u64, end: 5u64, len: 4u64 }.format().is_empty()
+    assert !BioError.InvalidVcfGenotype { line: 2u64 }.format().is_empty()
+}
+

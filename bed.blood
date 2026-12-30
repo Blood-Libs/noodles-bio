@@ -1,0 +1,415 @@
+/// BED (Browser Extensible Data) parser and writer supporting BED3, BED4, BED6, and BED12
+/// (plus intermediate BED5/BED9), skipping `track`/`browser`/`#` header lines and enforcing
+/// `start <= end`, `score` in `0..=1000`, and strict BED12 exon block geometry consistency.
+namespace noodles_bio
+
+/// Feature strand in BED6+ records (`+`, `-`, or `.`).
+@derive(Copy, Eq, Show)
+pub enum BedStrand {
+    Forward,
+    Reverse,
+    Unknown,
+}
+
+/// RGB color triplet (`R,G,B`, each `0..=255`) in BED9+ `itemRgb`.
+@derive(Copy, Eq, Show)
+pub struct BedRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Canonical BED column profiles.
+@derive(Copy, Eq, Show)
+pub enum BedFormat {
+    Bed3,
+    Bed4,
+    Bed6,
+    Bed12,
+}
+
+/// A parsed BED genomic interval record (0-based half-open `[start, end)`).
+@derive(Eq, Show)
+pub struct BedRecord {
+    pub chrom: str,
+    pub start: u64,
+    pub end: u64,
+    pub name: Option<str>,
+    pub score: Option<u16>,
+    pub strand: Option<BedStrand>,
+    pub thick_start: Option<u64>,
+    pub thick_end: Option<u64>,
+    pub item_rgb: Option<BedRgb>,
+    pub block_count: Option<u32>,
+    pub block_sizes: Vec<u64>,
+    pub block_starts: Vec<u64>,
+}
+
+/// Return the genomic length (`end - start`) of a BED interval.
+pub fn BedRecord.len(r: BedRecord) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Return `true` iff two BED records sit on the same chromosome and have non-empty half-open overlap.
+pub fn BedRecord.overlaps(a: BedRecord, b: BedRecord) -> bool {
+    a.chrom == b.chrom && a.start < b.end && b.start < a.end
+}
+
+/// Infer the minimal canonical `BedFormat` needed to serialize all populated fields of `r`.
+pub fn BedRecord.detected_format(r: BedRecord) -> BedFormat {
+    if r.block_count.is_some() || r.thick_start.is_some() || r.thick_end.is_some() || r.item_rgb.is_some() {
+        .Bed12
+    } else if r.score.is_some() || r.strand.is_some() {
+        .Bed6
+    } else if r.name.is_some() {
+        .Bed4
+    } else {
+        .Bed3
+    }
+}
+
+/// Check if a trimmed BED line is a `track`, `browser`, or `#` header/comment line.
+priv fn is_bed_header_line(line: [u8]) -> bool {
+    if line.len() == 0u64 { return true }
+    if line[0u64] == 35u8 { return true } // '#'
+    if bytes_starts_with(line, "track") {
+        if line.len() == 5u64 || line[5u64] == 32u8 || line[5u64] == 9u8 {
+            return true
+        }
+    }
+    if bytes_starts_with(line, "browser") {
+        if line.len() == 7u64 || line[7u64] == 32u8 || line[7u64] == 9u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Split a BED line into column `(start, end)` ranges. Uses `\t` if any tab exists, else runs of ASCII spaces.
+priv fn split_bed_columns(line: [u8]) -> Vec<(u64, u64)> {
+    if find_byte_from(line, 9u8, 0u64).is_some() {
+        return split_byte_ranges(line, 9u8)
+    }
+    let cols: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i: u64 = 0u64
+    while i < line.len() {
+        while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+            i += 1u64
+        }
+        if i >= line.len() { break }
+        let start: u64 = i
+        while i < line.len() && line[i] != 32u8 && line[i] != 9u8 {
+            i += 1u64
+        }
+        cols.push((start, i))
+    }
+    cols
+}
+
+/// Parse BED strand (`+`, `-`, `.`).
+priv fn parse_bed_strand(field: [u8], line_no: u64) -> BedStrand fails { BioError } {
+    if field.len() != 1u64 { fail .InvalidBedRecord { line: line_no } }
+    match field[0u64] {
+        43u8 => .Forward,
+        45u8 => .Reverse,
+        46u8 => .Unknown,
+        _ => fail .InvalidBedRecord { line: line_no },
+    }
+}
+
+/// Parse BED `itemRgb` (`R,G,B` with `0..=255`, or single `"0"` meaning `0,0,0`).
+priv fn parse_bed_rgb(field: [u8], line_no: u64) -> BedRgb fails { BioError } {
+    if bytes_eq(field, "0") || bytes_eq(field, ".") {
+        return BedRgb { r: 0u8, g: 0u8, b: 0u8 }
+    }
+    let parts: Vec<(u64, u64)> = split_byte_ranges(field, 44u8)
+    if parts.len() != 3u64 {
+        fail .InvalidBedRecord { line: line_no }
+    }
+    let (r0, r1): (u64, u64) = parts[0u64]
+    let (g0, g1): (u64, u64) = parts[1u64]
+    let (b0, b1): (u64, u64) = parts[2u64]
+    let r: u64 = parse_u64_bytes_strict(field[r0..r1], line_no)?
+    let g: u64 = parse_u64_bytes_strict(field[g0..g1], line_no)?
+    let b: u64 = parse_u64_bytes_strict(field[b0..b1], line_no)?
+    if r > 255u64 || g > 255u64 || b > 255u64 {
+        fail .InvalidBedRecord { line: line_no }
+    }
+    BedRgb { r: r.to_u8(), g: g.to_u8(), b: b.to_u8() }
+}
+
+/// Parse a comma-separated list of unsigned 64-bit integers (tolerating one optional UCSC trailing comma).
+priv fn parse_bed_u64_list(field: [u8], line_no: u64) -> Vec<u64> fails { BioError } {
+    if field.len() == 0u64 { fail .InvalidBedBlock { line: line_no } }
+    if bytes_eq(field, ".") {
+        return Vec.new<u64>()
+    }
+    let trimmed: [u8] = if field[field.len() - 1u64] == 44u8 {
+        field[0u64..(field.len() - 1u64)]
+    } else {
+        field
+    }
+    if trimmed.len() == 0u64 {
+        fail .InvalidBedBlock { line: line_no }
+    }
+    let parts: Vec<(u64, u64)> = split_byte_ranges(trimmed, 44u8)
+    let out: Vec<u64> = Vec.with_capacity<u64>(parts.len())
+    for p in parts {
+        let (a, b): (u64, u64) = p
+        let v: u64 = parse_u64_bytes_strict(trimmed[a..b], line_no)?
+        out.push(v)
+    }
+    out
+}
+
+/// Parse a single non-header BED line (BED3..BED12) with strict geometric validation.
+priv fn parse_bed_line(line: [u8], line_no: u64, byte_offset: u64) -> BedRecord fails { BioError } {
+    let cols: Vec<(u64, u64)> = split_bed_columns(line)
+    let ncol: u64 = cols.len()
+    if ncol < 3u64 || ncol > 12u64 || ncol == 10u64 || ncol == 11u64 {
+        fail .InvalidBedRecord { line: line_no }
+    }
+
+    let (c0, c1): (u64, u64) = cols[0u64]
+    if c0 == c1 { fail .InvalidBedRecord { line: line_no } }
+    let chrom: str = bytes_to_str(line[c0..c1], byte_offset + c0)?
+
+    let (s0, s1): (u64, u64) = cols[1u64]
+    let (e0, e1): (u64, u64) = cols[2u64]
+    let start: u64 = parse_u64_bytes_strict(line[s0..s1], line_no)?
+    let end: u64 = parse_u64_bytes_strict(line[e0..e1], line_no)?
+    if start > end {
+        fail .InvalidBedRecord { line: line_no }
+    }
+
+    let name: Option<str> = .None
+    let score: Option<u16> = .None
+    let strand: Option<BedStrand> = .None
+    let thick_start: Option<u64> = .None
+    let thick_end: Option<u64> = .None
+    let item_rgb: Option<BedRgb> = .None
+    let block_count: Option<u32> = .None
+    let block_sizes: Vec<u64> = Vec.new<u64>()
+    let block_starts: Vec<u64> = Vec.new<u64>()
+
+    if ncol >= 4u64 {
+        let (a, b): (u64, u64) = cols[3u64]
+        if a == b { fail .InvalidBedRecord { line: line_no } }
+        name = .Some(bytes_to_str(line[a..b], byte_offset + a)?)
+    }
+    if ncol >= 5u64 {
+        let (a, b): (u64, u64) = cols[4u64]
+        let sc: u64 = parse_u64_bytes_strict(line[a..b], line_no)?
+        if sc > 1000u64 { fail .InvalidBedRecord { line: line_no } }
+        score = .Some(sc.to_u16())
+    }
+    if ncol >= 6u64 {
+        let (a, b): (u64, u64) = cols[5u64]
+        strand = .Some(parse_bed_strand(line[a..b], line_no)?)
+    }
+    if ncol >= 7u64 {
+        let (a, b): (u64, u64) = cols[6u64]
+        let ts: u64 = parse_u64_bytes_strict(line[a..b], line_no)?
+        thick_start = .Some(ts)
+    }
+    if ncol >= 8u64 {
+        let (a, b): (u64, u64) = cols[7u64]
+        let te: u64 = parse_u64_bytes_strict(line[a..b], line_no)?
+        thick_end = .Some(te)
+        let ts: u64 = thick_start ?? 0u64
+        if ts > te {
+            fail .InvalidBedRecord { line: line_no }
+        }
+        // Allow UCSC non-coding convention (0, 0) or thickStart == thickEnd == start; otherwise must lie in [start, end].
+        if !(ts == 0u64 && te == 0u64) {
+            if ts < start || te > end {
+                fail .InvalidBedRecord { line: line_no }
+            }
+        }
+    }
+    if ncol >= 9u64 {
+        let (a, b): (u64, u64) = cols[8u64]
+        item_rgb = .Some(parse_bed_rgb(line[a..b], line_no)?)
+    }
+    if ncol == 12u64 {
+        let (bc0, bc1): (u64, u64) = cols[9u64]
+        let bc_u64: u64 = parse_u64_bytes_strict(line[bc0..bc1], line_no)?
+        if bc_u64 > std.u32.MAX.to_u64() {
+            fail .InvalidBedBlock { line: line_no }
+        }
+        let bc: u32 = bc_u64.to_u32()
+        let (bsz0, bsz1): (u64, u64) = cols[10u64]
+        let (bst0, bst1): (u64, u64) = cols[11u64]
+        block_sizes = parse_bed_u64_list(line[bsz0..bsz1], line_no)?
+        block_starts = parse_bed_u64_list(line[bst0..bst1], line_no)?
+
+        if block_sizes.len() != bc_u64 || block_starts.len() != bc_u64 {
+            fail .InvalidBedBlock { line: line_no }
+        }
+        let span: u64 = end - start
+        if bc_u64 == 0u64 {
+            if span != 0u64 {
+                fail .InvalidBedBlock { line: line_no }
+            }
+        } else {
+            if block_starts[0u64] != 0u64 {
+                fail .InvalidBedBlock { line: line_no }
+            }
+            let prev_end: u64 = 0u64
+            for i in 0u64..bc_u64 {
+                let bstart: u64 = block_starts[i]
+                let bsize: u64 = block_sizes[i]
+                if bsize == 0u64 {
+                    fail .InvalidBedBlock { line: line_no }
+                }
+                if i > 0u64 && bstart < prev_end {
+                    fail .InvalidBedBlock { line: line_no }
+                }
+                if bstart > span || bsize > span - bstart {
+                    fail .InvalidBedBlock { line: line_no }
+                }
+                prev_end = bstart + bsize
+            }
+            if prev_end != span {
+                fail .InvalidBedBlock { line: line_no }
+            }
+        }
+        block_count = .Some(bc)
+    }
+
+    BedRecord {
+        chrom,
+        start,
+        end,
+        name,
+        score,
+        strand,
+        thick_start,
+        thick_end,
+        item_rgb,
+        block_count,
+        block_sizes,
+        block_starts,
+    }
+}
+
+/// Parse a single BED record line.
+pub fn parse_bed_record(line: str) -> BedRecord fails { BioError } {
+    let raw: [u8] = strip_trailing_cr(line)
+    let (lo, hi): (u64, u64) = trim_ascii_bounds(raw)
+    if lo == hi { fail .Empty }
+    parse_bed_line(raw[lo..hi], 1u64, lo)?
+}
+
+/// Parse a multi-record BED document from raw bytes, skipping empty lines, `#`, `track`, and `browser` lines.
+pub fn parse_bed_bytes(src: [u8]) -> Vec<BedRecord> fails { BioError } {
+    let out: Vec<BedRecord> = Vec.new<BedRecord>()
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        pos = next_pos
+        let line: [u8] = src[lo..hi]
+        let (tlo, thi): (u64, u64) = trim_ascii_bounds(line)
+        if tlo == thi { continue }
+        let trimmed: [u8] = line[tlo..thi]
+        if is_bed_header_line(trimmed) { continue }
+        out.push(parse_bed_line(trimmed, line_no, lo + tlo)?)
+    }
+    out
+}
+
+/// Parse a multi-record BED document from UTF-8 text.
+pub fn parse_bed(src: str) -> Vec<BedRecord> fails { BioError } {
+    let raw: [u8] = src
+    parse_bed_bytes(raw)?
+}
+
+/// Format a `BedStrand` into its single ASCII byte.
+@inline
+priv fn bed_strand_byte(s: BedStrand) -> u8 {
+    match s {
+        .Forward => 43u8,
+        .Reverse => 45u8,
+        .Unknown => 46u8,
+    }
+}
+
+/// Append a `BedRecord` serialized under `fmt` (without trailing newline) into `out`.
+priv fn write_bed_record_into(mut out: std.bytes.Bytes, rec: BedRecord, fmt: BedFormat) {
+    out.push_str(rec.chrom)
+    out.push_byte(9u8)
+    out.push_u64(rec.start)
+    out.push_byte(9u8)
+    out.push_u64(rec.end)
+
+    if fmt is .Bed3 { return }
+
+    out.push_byte(9u8)
+    out.push_str(rec.name ?? ".")
+    if fmt is .Bed4 { return }
+
+    out.push_byte(9u8)
+    out.push_u64((rec.score ?? 0u16).to_u64())
+    out.push_byte(9u8)
+    out.push_byte(bed_strand_byte(rec.strand ?? .Unknown))
+    if fmt is .Bed6 { return }
+
+    // BED12
+    out.push_byte(9u8)
+    out.push_u64(rec.thick_start ?? rec.start)
+    out.push_byte(9u8)
+    out.push_u64(rec.thick_end ?? rec.end)
+    out.push_byte(9u8)
+    let rgb: BedRgb = rec.item_rgb ?? BedRgb { r: 0u8, g: 0u8, b: 0u8 }
+    out.push_u64(rgb.r.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(rgb.g.to_u64())
+    out.push_byte(44u8)
+    out.push_u64(rgb.b.to_u64())
+    out.push_byte(9u8)
+    let bc: u32 = rec.block_count ?? rec.block_sizes.len().to_u32()
+    out.push_u64(bc.to_u64())
+    out.push_byte(9u8)
+    if rec.block_sizes.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.block_sizes.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_u64(rec.block_sizes[i])
+        }
+    }
+    out.push_byte(9u8)
+    if rec.block_starts.len() == 0u64 {
+        out.push_byte(46u8)
+    } else {
+        for i in 0u64..rec.block_starts.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_u64(rec.block_starts[i])
+        }
+    }
+}
+
+/// Serialize a single `BedRecord` in the explicitly requested `BedFormat` (no trailing newline).
+pub fn write_bed_record_with_format(rec: BedRecord, fmt: BedFormat) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_bed_record_into(mut out, rec, fmt)
+    out.to_str() ?? ""
+}
+
+/// Serialize a single `BedRecord`, auto-detecting BED3/BED4/BED6/BED12 from its populated fields.
+pub fn write_bed_record(rec: BedRecord) -> str {
+    write_bed_record_with_format(rec, rec.detected_format())
+}
+
+/// Serialize a list of BED records, one per line (`\n`-terminated).
+pub fn write_bed(records: [BedRecord]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for rec in records {
+        write_bed_record_into(mut out, rec, rec.detected_format())
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}

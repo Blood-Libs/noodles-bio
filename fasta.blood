@@ -1,0 +1,510 @@
+/// FASTA parser/writer, samtools-compatible `.fai` indexer/parser/slicer, and
+/// fast biological sequence primitives (IUPAC validation, case-preserving reverse complement,
+/// GC content, and NCBI Table 1 DNA/RNA-to-protein translation).
+namespace noodles_bio
+
+/// NCBI Standard Genetic Code (Table 1) lookup table indexed by `(b0 << 4) | (b1 << 2) | b2`
+/// where `T/U = 0`, `C = 1`, `A = 2`, `G = 3`.
+priv const NCBI_TABLE_1: [u8; 64] = [
+    // TT*: F F L L
+    70u8, 70u8, 76u8, 76u8,
+    // TC*: S S S S
+    83u8, 83u8, 83u8, 83u8,
+    // TA*: Y Y * *
+    89u8, 89u8, 42u8, 42u8,
+    // TG*: C C * W
+    67u8, 67u8, 42u8, 87u8,
+    // CT*: L L L L
+    76u8, 76u8, 76u8, 76u8,
+    // CC*: P P P P
+    80u8, 80u8, 80u8, 80u8,
+    // CA*: H H Q Q
+    72u8, 72u8, 81u8, 81u8,
+    // CG*: R R R R
+    82u8, 82u8, 82u8, 82u8,
+    // AT*: I I I M
+    73u8, 73u8, 73u8, 77u8,
+    // AC*: T T T T
+    84u8, 84u8, 84u8, 84u8,
+    // AA*: N N K K
+    78u8, 78u8, 75u8, 75u8,
+    // AG*: S S R R
+    83u8, 83u8, 82u8, 82u8,
+    // GT*: V V V V
+    86u8, 86u8, 86u8, 86u8,
+    // GC*: A A A A
+    65u8, 65u8, 65u8, 65u8,
+    // GA*: D D E E
+    68u8, 68u8, 69u8, 69u8,
+    // GG*: G G G G
+    71u8, 71u8, 71u8, 71u8,
+]
+
+/// A single FASTA record (`>name [description]` followed by sequence bytes).
+@derive(Eq, Show)
+pub struct FastaRecord {
+    pub name: str,
+    pub description: Option<str>,
+    pub sequence: Vec<u8>,
+}
+
+/// A single FASTA index (`.fai`) entry matching the samtools `faidx` 5-column layout.
+@derive(Eq, Show)
+pub struct FaiRecord {
+    pub name: str,
+    pub length: u64,
+    pub offset: u64,
+    pub line_bases: u64,
+    pub line_width: u64,
+}
+
+/// Parse a FASTA definition header line (`>name [description]`).
+priv fn parse_fasta_definition(line_bytes: [u8], line_no: u64, byte_offset: u64) -> (str, Option<str>) fails { BioError } {
+    if line_bytes.len() < 2u64 || line_bytes[0u64] != 62u8 {
+        fail .InvalidFastaHeader { line: line_no }
+    }
+    let body: [u8] = line_bytes[1u64..line_bytes.len()]
+    let name_end: u64 = 0u64
+    while name_end < body.len() && !is_ascii_ws(body[name_end]) {
+        name_end += 1u64
+    }
+    if name_end == 0u64 {
+        fail .InvalidFastaHeader { line: line_no }
+    }
+    let name: str = bytes_to_str(body[0u64..name_end], byte_offset + 1u64)?
+    let rest: [u8] = body[name_end..body.len()]
+    let (dlo, dhi): (u64, u64) = trim_ascii_bounds(rest)
+    let desc: Option<str> = if dlo < dhi {
+        .Some(bytes_to_str(rest[dlo..dhi], byte_offset + 1u64 + name_end + dlo)?)
+    } else {
+        .None
+    }
+    (name, desc)
+}
+
+/// Parse a multi-record FASTA document from raw bytes (CRLF or LF, ignoring blank lines).
+pub fn parse_fasta_bytes(src: [u8]) -> Vec<FastaRecord> fails { BioError } {
+    let records: Vec<FastaRecord> = Vec.new<FastaRecord>()
+    let has_current: bool = false
+    let cur_name: str = ""
+    let cur_desc: Option<str> = .None
+    let cur_seq: Vec<u8> = Vec.new<u8>()
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        let raw_line: [u8] = src[lo..hi]
+        let (tlo, thi): (u64, u64) = trim_ascii_bounds(raw_line)
+        if tlo == thi {
+            pos = next_pos
+            continue
+        }
+        if raw_line[tlo] == 62u8 {
+            if has_current {
+                records.push(FastaRecord {
+                    name: cur_name,
+                    description: cur_desc,
+                    sequence: cur_seq,
+                })
+                cur_seq = Vec.new<u8>()
+            }
+            let (name, desc): (str, Option<str>) = parse_fasta_definition(raw_line[tlo..thi], line_no, lo + tlo)?
+            cur_name = name
+            cur_desc = desc
+            has_current = true
+        } else {
+            if !has_current {
+                fail .UnexpectedFastaData { line: line_no }
+            }
+            for i in tlo..thi {
+                let b: u8 = raw_line[i]
+                if !is_ascii_ws(b) {
+                    cur_seq.push(b)
+                }
+            }
+        }
+        pos = next_pos
+    }
+
+    if has_current {
+        records.push(FastaRecord {
+            name: cur_name,
+            description: cur_desc,
+            sequence: cur_seq,
+        })
+    }
+    records
+}
+
+/// Parse a multi-record FASTA document from UTF-8 text.
+pub fn parse_fasta(src: str) -> Vec<FastaRecord> fails { BioError } {
+    let raw: [u8] = src
+    parse_fasta_bytes(raw)?
+}
+
+/// Write a single FASTA record into `out`, wrapping sequence lines at `line_width` columns (`0` disables wrapping).
+priv fn write_fasta_record_into(mut out: std.bytes.Bytes, rec: FastaRecord, line_width: u64) {
+    out.push_byte(62u8)
+    out.push_str(rec.name)
+    if rec.description is .Some(desc) {
+        if !desc.is_empty() {
+            out.push_byte(32u8)
+            out.push_str(desc)
+        }
+    }
+    out.push_byte(10u8)
+
+    let seq: [u8] = rec.sequence.view_of()
+    if seq.len() == 0u64 { return }
+    if line_width == 0u64 {
+        out.push_bytes(seq)
+        out.push_byte(10u8)
+        return
+    }
+    let idx: u64 = 0u64
+    while idx < seq.len() {
+        let end: u64 = if seq.len() - idx > line_width { idx + line_width } else { seq.len() }
+        out.push_bytes(seq[idx..end])
+        out.push_byte(10u8)
+        idx = end
+    }
+}
+
+/// Serialize a single FASTA record with configurable line wrapping (`0` for unwrapped, e.g. `60` or `80`).
+pub fn write_fasta_record(rec: FastaRecord, line_width: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rec.name.len() + rec.sequence.len() + 32u64)
+    write_fasta_record_into(mut out, rec, line_width)
+    out.to_str() ?? ""
+}
+
+/// Serialize FASTA records with configurable line wrapping (`0` for unwrapped, e.g. `60` or `80`).
+pub fn write_fasta(records: [FastaRecord], line_width: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for rec in records {
+        write_fasta_record_into(mut out, rec, line_width)
+    }
+    out.to_str() ?? ""
+}
+
+/// Serialize FASTA records using the standard 80-column line wrap.
+pub fn format_fasta(records: [FastaRecord]) -> str {
+    write_fasta(records, 80u64)
+}
+
+/// Extract a 1-based inclusive subsequence `[start, end]` from a `FastaRecord`.
+pub fn FastaRecord.slice(rec: FastaRecord, start: u64, end: u64) -> Vec<u8> fails { BioError } {
+    let n: u64 = rec.sequence.len()
+    if start == 0u64 || end < start || end > n {
+        fail .InvalidSliceRange { start, end, len: n }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start + 1u64)
+    for i in (start - 1u64)..end {
+        out.push(rec.sequence[i])
+    }
+    out
+}
+
+/// Compute the byte offset in the FASTA buffer for 1-based position `pos_1based` using this `.fai` entry.
+pub fn FaiRecord.byte_offset_1based(r: FaiRecord, pos_1based: u64) -> u64 fails { BioError } {
+    if pos_1based == 0u64 || pos_1based > r.length || r.line_bases == 0u64 || r.line_width < r.line_bases {
+        fail .InvalidSliceRange { start: pos_1based, end: pos_1based, len: r.length }
+    }
+    let zero_idx: u64 = pos_1based - 1u64
+    let full_lines: u64 = zero_idx / r.line_bases
+    let col: u64 = zero_idx % r.line_bases
+    r.offset + full_lines * r.line_width + col
+}
+
+/// Build a samtools-compatible `.fai` index directly from raw FASTA bytes in memory.
+/// Validates constant `line_bases` and `line_width` across every non-final sequence line.
+pub fn index_fasta_bytes(src: [u8]) -> Vec<FaiRecord> fails { BioError } {
+    let out: Vec<FaiRecord> = Vec.new<FaiRecord>()
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+
+    while pos < src.len() {
+        let .Some((hlo, hhi, hnext)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        let hdr_line: [u8] = src[hlo..hhi]
+        if hdr_line.len() == 0u64 {
+            fail .InvalidFastaHeader { line: line_no }
+        }
+        let (name, _): (str, Option<str>) = parse_fasta_definition(hdr_line, line_no, hlo)?
+        let seq_offset: u64 = hnext
+        pos = hnext
+
+        if pos >= src.len() || src[pos] == 62u8 {
+            fail .InvalidFaiGeometry { line: line_no }
+        }
+
+        // First sequence line defines expected line_bases and line_width.
+        let .Some((slo, shi, snext)) = next_line_span(src, pos) else {
+            fail .InvalidFaiGeometry { line: line_no }
+        }
+        line_no += 1u64
+        let expected_line_bases: u64 = shi - slo
+        let expected_line_width: u64 = snext - slo
+        if expected_line_bases == 0u64 || expected_line_width == 0u64 {
+            fail .InvalidFaiGeometry { line: line_no }
+        }
+        let total_bases: u64 = expected_line_bases
+        pos = snext
+
+        while pos < src.len() && src[pos] != 62u8 {
+            let .Some((llo, lhi, lnext)) = next_line_span(src, pos) else { break }
+            line_no += 1u64
+            let cur_bases: u64 = lhi - llo
+            let cur_width: u64 = lnext - llo
+            let is_last: bool = lnext >= src.len() || src[lnext] == 62u8
+            if is_last {
+                if cur_bases == 0u64 || cur_bases > expected_line_bases || cur_width > expected_line_width {
+                    fail .InvalidFaiGeometry { line: line_no }
+                }
+            } else {
+                if cur_bases != expected_line_bases || cur_width != expected_line_width {
+                    fail .InvalidFaiGeometry { line: line_no }
+                }
+            }
+            total_bases += cur_bases
+            pos = lnext
+        }
+
+        out.push(FaiRecord {
+            name,
+            length: total_bases,
+            offset: seq_offset,
+            line_bases: expected_line_bases,
+            line_width: expected_line_width,
+        })
+    }
+
+    out
+}
+
+/// Build a `.fai` index from a FASTA UTF-8 string.
+pub fn index_fasta(src: str) -> Vec<FaiRecord> fails { BioError } {
+    let raw: [u8] = src
+    index_fasta_bytes(raw)?
+}
+
+/// Parse a 5-column tab-separated `.fai` index from raw bytes.
+pub fn parse_fai_bytes(src: [u8]) -> Vec<FaiRecord> fails { BioError } {
+    let out: Vec<FaiRecord> = Vec.new<FaiRecord>()
+    let pos: u64 = 0u64
+    let line_no: u64 = 0u64
+
+    while pos < src.len() {
+        let .Some((lo, hi, next_pos)) = next_line_span(src, pos) else { break }
+        line_no += 1u64
+        pos = next_pos
+        if lo == hi { continue }
+
+        let line: [u8] = src[lo..hi]
+        let fields: Vec<(u64, u64)> = split_byte_ranges(line, 9u8)
+        if fields.len() != 5u64 {
+            fail .InvalidFaiRecord { line: line_no }
+        }
+        let (n0, n1): (u64, u64) = fields[0u64]
+        if n0 == n1 { fail .InvalidFaiRecord { line: line_no } }
+        let name: str = bytes_to_str(line[n0..n1], lo + n0)?
+        let (l0, l1): (u64, u64) = fields[1u64]
+        let (o0, o1): (u64, u64) = fields[2u64]
+        let (b0, b1): (u64, u64) = fields[3u64]
+        let (w0, w1): (u64, u64) = fields[4u64]
+
+        let length: u64 = parse_u64_bytes_strict(line[l0..l1], line_no)?
+        let offset: u64 = parse_u64_bytes_strict(line[o0..o1], line_no)?
+        let line_bases: u64 = parse_u64_bytes_strict(line[b0..b1], line_no)?
+        let line_width: u64 = parse_u64_bytes_strict(line[w0..w1], line_no)?
+        if line_bases == 0u64 || line_width < line_bases {
+            fail .InvalidFaiRecord { line: line_no }
+        }
+
+        out.push(FaiRecord { name, length, offset, line_bases, line_width })
+    }
+    out
+}
+
+/// Parse a `.fai` index from UTF-8 text.
+pub fn parse_fai(src: str) -> Vec<FaiRecord> fails { BioError } {
+    let raw: [u8] = src
+    parse_fai_bytes(raw)?
+}
+
+/// Serialize `.fai` records into standard 5-column tab-delimited text.
+pub fn write_fai(records: [FaiRecord]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in records {
+        out.push_str(r.name)
+        out.push_byte(9u8)
+        out.push_u64(r.length)
+        out.push_byte(9u8)
+        out.push_u64(r.offset)
+        out.push_byte(9u8)
+        out.push_u64(r.line_bases)
+        out.push_byte(9u8)
+        out.push_u64(r.line_width)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+/// Slice a 1-based inclusive `[start, end]` subsequence directly from raw FASTA bytes using its `FaiRecord`.
+pub fn slice_fasta_with_fai(fasta_src: [u8], fai: FaiRecord, start: u64, end: u64) -> Vec<u8> fails { BioError } {
+    if start == 0u64 || end < start || end > fai.length {
+        fail .InvalidSliceRange { start, end, len: fai.length }
+    }
+    let want: u64 = end - start + 1u64
+    let byte_pos: u64 = fai.byte_offset_1based(start)?
+    if byte_pos >= fasta_src.len() {
+        fail .InvalidSliceRange { start, end, len: fai.length }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(want)
+    let p: u64 = byte_pos
+    while out.len() < want && p < fasta_src.len() {
+        let b: u8 = fasta_src[p]
+        p += 1u64
+        if b == 10u8 || b == 13u8 { continue }
+        out.push(b)
+    }
+    if out.len() != want {
+        fail .InvalidSliceRange { start, end, len: fai.length }
+    }
+    out
+}
+
+// --- Biological Sequence Primitives ---
+
+/// Zero-allocation validator: returns `true` iff every byte in `seq` is a valid IUPAC DNA code
+/// (`A, C, G, T, R, Y, S, W, K, M, B, D, H, V, N`, uppercase or lowercase).
+pub fn is_valid_dna_iupac(seq: [u8]) -> bool {
+    for i in 0u64..seq.len() {
+        if DNA_IUPAC_LUT[seq[i].to_u64()] == 0u8 { return false }
+    }
+    true
+}
+
+/// Zero-allocation validator: returns `true` iff every byte in `seq` is a valid IUPAC RNA code
+/// (`A, C, G, U, R, Y, S, W, K, M, B, D, H, V, N`, uppercase or lowercase).
+pub fn is_valid_rna_iupac(seq: [u8]) -> bool {
+    for i in 0u64..seq.len() {
+        let b: u8 = seq[i]
+        if b == 84u8 || b == 116u8 { return false }
+        if b == 85u8 || b == 117u8 { continue }
+        if DNA_IUPAC_LUT[b.to_u64()] == 0u8 { return false }
+    }
+    true
+}
+
+/// Return the case-preserving IUPAC DNA complement of a single nucleotide byte.
+pub fn complement_base(b: u8) -> u8 fails { BioError } {
+    let c: u8 = DNA_COMPLEMENT_LUT[b.to_u64()]
+    if c == 0u8 {
+        fail .InvalidIupacBase { byte: b, at: 0u64 }
+    }
+    c
+}
+
+/// Compute the case-preserving IUPAC complement of a nucleotide sequence without reversing.
+pub fn complement(seq: [u8]) -> Vec<u8> fails { BioError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(seq.len())
+    for i in 0u64..seq.len() {
+        let b: u8 = seq[i]
+        let c: u8 = DNA_COMPLEMENT_LUT[b.to_u64()]
+        if c == 0u8 {
+            fail .InvalidIupacBase { byte: b, at: i }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Compute the case-preserving IUPAC reverse complement of a DNA (or U->A) sequence.
+pub fn reverse_complement(seq: [u8]) -> Vec<u8> fails { BioError } {
+    let n: u64 = seq.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = seq[i]
+        let c: u8 = DNA_COMPLEMENT_LUT[b.to_u64()]
+        if c == 0u8 {
+            fail .InvalidIupacBase { byte: b, at: i }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Short alias for `reverse_complement`.
+pub fn revcomp(seq: [u8]) -> Vec<u8> fails { BioError } {
+    reverse_complement(seq)?
+}
+
+/// Compute GC fraction (`(count(G, g, C, c)) / seq.len()`) in `[0.0, 1.0]`. Returns `0.0` for empty input.
+pub fn gc_content(seq: [u8]) -> f64 {
+    if seq.len() == 0u64 { return 0.0 }
+    let gc: u64 = 0u64
+    for i in 0u64..seq.len() {
+        let b: u8 = seq[i]
+        if b == 71u8 || b == 103u8 || b == 67u8 || b == 99u8 {
+            gc += 1u64
+        }
+    }
+    gc.to_f64() / seq.len().to_f64()
+}
+
+/// Map a DNA/RNA base byte to its 2-bit index (`T/U=0, C=1, A=2, G=3`), or `255` if ambiguous/invalid.
+@inline
+priv fn codon_base_idx(b: u8) -> u8 {
+    match b {
+        84u8 | 116u8 | 85u8 | 117u8 => 0u8,
+        67u8 | 99u8 => 1u8,
+        65u8 | 97u8 => 2u8,
+        71u8 | 103u8 => 3u8,
+        _ => 255u8,
+    }
+}
+
+/// Translate a single DNA or RNA codon (case-insensitive) using NCBI Standard Genetic Code (Table 1).
+/// Returns single-letter IUPAC amino acid ASCII (`A`..`Y`), `*` for stop (`TAA`/`TAG`/`TGA`),
+/// or `X` for codons containing ambiguous or unrecognized bases.
+pub fn translate_codon(b0: u8, b1: u8, b2: u8) -> u8 {
+    let i0: u8 = codon_base_idx(b0)
+    let i1: u8 = codon_base_idx(b1)
+    let i2: u8 = codon_base_idx(b2)
+    if i0 == 255u8 || i1 == 255u8 || i2 == 255u8 {
+        return 88u8 // 'X'
+    }
+    let idx: u64 = ((i0.to_u64() << 4u64) | (i1.to_u64() << 2u64) | i2.to_u64())
+    NCBI_TABLE_1[idx]
+}
+
+/// Translate a DNA or RNA sequence from reading frame 0 using NCBI Standard Genetic Code (Table 1).
+/// Trailing incomplete codons (1 or 2 leftover bases) are ignored; stop codons emit `*`.
+pub fn translate_dna(seq: [u8]) -> str {
+    let n_codons: u64 = seq.len() / 3u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_codons)
+    let i: u64 = 0u64
+    while i + 2u64 < seq.len() {
+        out.push_byte(translate_codon(seq[i], seq[i + 1u64], seq[i + 2u64]))
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Translate a DNA or RNA sequence from reading frame 0 up to (excluding) the first stop codon (`*`).
+pub fn translate_dna_to_stop(seq: [u8]) -> str {
+    let n_codons: u64 = seq.len() / 3u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_codons)
+    let i: u64 = 0u64
+    while i + 2u64 < seq.len() {
+        let aa: u8 = translate_codon(seq[i], seq[i + 1u64], seq[i + 2u64])
+        if aa == 42u8 { break }
+        out.push_byte(aa)
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
