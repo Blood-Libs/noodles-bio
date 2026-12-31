@@ -1,5 +1,9 @@
 # `noodles_bio`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/noodles-bio@v0.1.0 --name noodles_bio` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` bioinformatics core standard format parsers, writers, indexers, and sequence utilities inspired by [`zaeleus/noodles`](https://github.com/zaeleus/noodles) — covering **FASTA + `.fai`**, **FASTQ + Phred33/64**, **VCF 4.3**, **GFF3**, **BED (BED3/4/6/12)**, and **SAM 1.6 + CIGAR**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 OS/disk I/O** (100% over `[u8]` / `str` in memory), **0 external dependencies** (Blood `std` only).
@@ -110,6 +114,27 @@ Studied upstream commit: `51605079686be873bf85b9285220eb08398d1b70`.
 
 - **Text Formats in Memory Only:** By design (`caps: []`), all parsers operate on `[u8]` / `str` slices in memory. Callers decompressing `.gz`/`.bgz` files can combine Blood `std.compress` with `noodles_bio`.
 - **Binary HTS Formats (BAM / CRAM / BCF / Tabix / CSI):** Planned for a future phase or companion package; `noodles_bio` `v0.1.0` focuses on the 6 canonical text bioinformatics standards.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `noodles-fasta` 0.71.0 + `noodles-fastq` 0.24.0 + `noodles-vcf` 0.99.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`6333494055978980478`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 76-noodles-bio Benchmark Workload (Multi-Format Bioinformatics Parse: FASTA + FASTQ + VCF 4.3 + SAM 1.6)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.424 ms/call | 0.847 ms/call | **Blood 2.00× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2888 KiB | 3520 KiB | -18% |
+| **Native ELF binary** (stripped release) | 234.1 KiB | 671.9 KiB | -65% |
+| **Release build time** (cold) | 1.9s | 12.7s | 6.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.813 ms/call | 0.886 ms/call | **Blood 1.09× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 116.7 KiB / **47.5 KiB** | 354.6 KiB / 114.4 KiB | -59% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 89.2 KiB / **42.9 KiB** | 269.2 KiB / 105.7 KiB | -59% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (1.59s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.00× faster natively** (`0.424 ms` vs `0.847 ms`) and **Blood is 1.09× faster in WASM32** (-59% `Oz` gz), with `0 unsafe`, `caps: []`, -65% native ELF, and -18% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
