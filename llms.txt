@@ -1,0 +1,29 @@
+# noodles-bio (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) bioinformatics standard parsers & writers: FASTA, FASTQ (Phred), VCF 4.3, GFF3, BED, and SAM/CIGAR
+
+- Version: v0.1.0
+- Package name: noodles_bio
+- Install: `blood pkg add github:Blood-Libs/noodles-bio@v0.1.0 --name noodles_bio`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/noodles-bio
+- Docs: https://blood-libs.github.io/noodles-bio/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.424 ms vs Rust 0.847 ms (2.00x Rust/Blood)
+- WASM32: Blood 0.813 ms vs Rust 0.886 ms
+- Native ELF: Blood 234.1 KiB vs Rust 671.9 KiB (-65%)
+- Peak RSS: Blood 2888 KiB vs Rust 3520 KiB (-18%)
+
+## Modules (8 source files, 5721 LOC, 68 pub fn)
+- `bed.blood` (415 LOC, 6 pub fn, 4 pub types)
+- `error.blood` (94 LOC, 0 pub fn, 1 pub types)
+- `fasta.blood` (510 LOC, 21 pub fn, 2 pub types)
+- `fastq.blood` (365 LOC, 17 pub fn, 2 pub types)
+- `gff.blood` (514 LOC, 8 pub fn, 7 pub types)
+- `sam.blood` (928 LOC, 9 pub fn, 23 pub types)
+- `util.blood` (280 LOC, 0 pub fn, 0 pub types)
+- `vcf.blood` (1282 LOC, 7 pub fn, 17 pub types)
